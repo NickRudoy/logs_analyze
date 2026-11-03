@@ -15,7 +15,9 @@ DEFAULT_CONFIG = {
     },
     "geoip": {
         "enabled": True,
-        "api_delay": 0.2
+        "api_delay": 0.2,
+        "cache_db": None,
+        "mmdb_path": None
     },
     "ai": {
         "enabled": False,

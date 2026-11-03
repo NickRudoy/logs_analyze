@@ -2,6 +2,9 @@
 venv/
 ai_env/
 logs/
+logs-1/
+img/
+
 results/
 __pycache__/
 *.pyc
@@ -27,4 +30,6 @@ __pycache__/
 *.sql
 *.ods
 *.docx
+*.pptx
 *.txt
+.htaccess

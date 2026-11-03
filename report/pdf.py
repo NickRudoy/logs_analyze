@@ -7,28 +7,48 @@ from datetime import datetime
 from pathlib import Path
 
 
+def _normalize_search_analyses(search_analyses=None, google_analysis=None, yandex_analysis=None):
+    if search_analyses is not None:
+        return {k: v for k, v in search_analyses.items() if v}
+    result = {}
+    if google_analysis:
+        result['google'] = google_analysis
+    if yandex_analysis:
+        result['yandex'] = yandex_analysis
+    return result
+
+
+def _search_total(engine_key, analysis):
+    return analysis.get('total', analysis.get(f'total_{engine_key}', 0))
+
+
+def _search_share(engine_key, analysis):
+    return analysis.get('share', analysis.get(f'{engine_key}_share', 0))
+
+
 class PdfReporter:
     """Генератор профессионального PDF-резюме через системный HTML->PDF converter."""
 
     def __init__(self, output_path):
         self.output_path = str(output_path).replace(".xlsx", ".pdf")
 
-    def generate(self, bounce_analysis, suspicious_patterns, load_analysis=None, investigation=None, summary_extra=None):
+    def generate(self, bounce_analysis, suspicious_patterns, load_analysis=None, investigation=None, summary_extra=None, google_analysis=None, yandex_analysis=None, search_analyses=None):
         print(f"\nГенерация PDF отчета: {self.output_path}")
+        search_analyses = _normalize_search_analyses(search_analyses, google_analysis, yandex_analysis)
         try:
-            self._write_reportlab_pdf(bounce_analysis, suspicious_patterns, load_analysis, investigation, summary_extra)
+            self._write_reportlab_pdf(bounce_analysis, suspicious_patterns, load_analysis, investigation, summary_extra, search_analyses)
         except Exception as reportlab_exc:
             print(f"ReportLab PDF недоступен, пробуем HTML->PDF: {reportlab_exc}")
-            html_content = self._build_html(bounce_analysis, suspicious_patterns, load_analysis, investigation, summary_extra)
+            html_content = self._build_html(bounce_analysis, suspicious_patterns, load_analysis, investigation, summary_extra, search_analyses)
             try:
                 self._html_to_pdf(html_content)
             except Exception as html_exc:
                 print(f"HTML->PDF недоступен, используем встроенный PDF renderer: {html_exc}")
-                self._write_simple_pdf(bounce_analysis, suspicious_patterns, load_analysis, investigation, summary_extra)
+                self._write_simple_pdf(bounce_analysis, suspicious_patterns, load_analysis, investigation, summary_extra, search_analyses)
         print(f"PDF отчет сохранен: {self.output_path}")
         return self.output_path
 
-    def _write_reportlab_pdf(self, bounce_analysis, suspicious_patterns, load_analysis, investigation, summary_extra=None):
+    def _write_reportlab_pdf(self, bounce_analysis, suspicious_patterns, load_analysis, investigation, summary_extra=None, search_analyses=None):
         from reportlab.lib import colors
         from reportlab.lib.enums import TA_CENTER
         from reportlab.lib.pagesizes import A4
@@ -111,7 +131,40 @@ class PdfReporter:
                 else:
                     right_key, right_value = "", ""
                 metrics.append([str(left_key), str(left_value), str(right_key), str(right_value)])
+        for engine_key, analysis in (search_analyses or {}).items():
+            engine_name = analysis.get("engine_name", engine_key.capitalize())
+            metrics.append([
+                f"{engine_name} referer",
+                f"{_search_total(engine_key, analysis):,}",
+                f"{engine_name} Bounce Rate",
+                f"{analysis.get('bounce_rate', 0):.2f}%",
+            ])
         story.append(self._rl_table(metrics, [34 * mm, 38 * mm, 40 * mm, 38 * mm], font_size=9, header=False))
+
+        if search_analyses:
+            story.append(Paragraph("Поисковый трафик", styles["H2Ru"]))
+            rows = [["Источник", "Запросов", "Доля", "Сессий", "Отказов", "Bounce Rate"]]
+            for engine_key, analysis in search_analyses.items():
+                engine_name = analysis.get("engine_name", engine_key.capitalize())
+                rows.append([
+                    engine_name,
+                    f"{_search_total(engine_key, analysis):,}",
+                    f"{_search_share(engine_key, analysis):.2f}%",
+                    f"{analysis.get('sessions', 0):,}",
+                    f"{analysis.get('bounces', 0):,}",
+                    f"{analysis.get('bounce_rate', 0):.2f}%",
+                ])
+            story.append(self._rl_table(rows, [28 * mm, 25 * mm, 22 * mm, 24 * mm, 24 * mm, 28 * mm]))
+            for engine_key, analysis in search_analyses.items():
+                engine_name = analysis.get("engine_name", engine_key.capitalize())
+                rows = [["Тип", "Значение", "Запросов"]]
+                for url, count in analysis.get("top_urls", [])[:6]:
+                    rows.append(["URL", url, f"{count:,}"])
+                for referer, count in analysis.get("top_referers", [])[:6]:
+                    rows.append(["Referer", referer, f"{count:,}"])
+                if len(rows) > 1:
+                    story.append(Paragraph(f"Топ переходы из {engine_name}", styles["H3Ru"]))
+                    story.append(self._rl_table(rows, [20 * mm, 120 * mm, 22 * mm], font_size=7.1))
 
         if investigation.get("conclusion"):
             story.append(Paragraph("Executive Summary", styles["H2Ru"]))
@@ -453,12 +506,12 @@ class PdfReporter:
             except OSError:
                 pass
 
-    def _write_simple_pdf(self, bounce_analysis, suspicious_patterns, load_analysis, investigation, summary_extra=None):
-        lines = self._build_plain_lines(bounce_analysis, suspicious_patterns, load_analysis, investigation or {}, summary_extra)
+    def _write_simple_pdf(self, bounce_analysis, suspicious_patterns, load_analysis, investigation, summary_extra=None, search_analyses=None):
+        lines = self._build_plain_lines(bounce_analysis, suspicious_patterns, load_analysis, investigation or {}, summary_extra, search_analyses)
         writer = _SimpleUnicodePdf(self.output_path)
         writer.write(lines)
 
-    def _build_plain_lines(self, bounce_analysis, suspicious_patterns, load_analysis, investigation, summary_extra=None):
+    def _build_plain_lines(self, bounce_analysis, suspicious_patterns, load_analysis, investigation, summary_extra=None, search_analyses=None):
         security = investigation.get("security", {})
         contrib = investigation.get("bounce_contribution", {})
         lines = [
@@ -473,6 +526,15 @@ class PdfReporter:
         if summary_extra:
             for key, value in summary_extra.items():
                 lines.append(("p", f"{key}: {value}"))
+        if search_analyses:
+            lines.append(("h2", "Поисковый трафик"))
+            for engine_key, analysis in search_analyses.items():
+                engine_name = analysis.get("engine_name", engine_key.capitalize())
+                lines.append(("p", f"{engine_name}: requests={_search_total(engine_key, analysis):,}, share={_search_share(engine_key, analysis):.2f}%, sessions={analysis.get('sessions', 0):,}, bounces={analysis.get('bounces', 0):,}, bounce_rate={analysis.get('bounce_rate', 0):.2f}%"))
+                for url, count in analysis.get("top_urls", [])[:5]:
+                    lines.append(("p", f"{engine_name} URL: {count:,} | {url}"))
+                for referer, count in analysis.get("top_referers", [])[:5]:
+                    lines.append(("p", f"{engine_name} referer: {count:,} | {referer}"))
         if load_analysis:
             lines.extend([
                 ("p", f"Периоды высокой нагрузки: {len(load_analysis.get('high_load_periods', []))}"),
@@ -521,7 +583,7 @@ class PdfReporter:
                 lines.append(("p", f"{row['item']} | {row['action']} | {row['note']}"))
         return lines
 
-    def _build_html(self, bounce_analysis, suspicious_patterns, load_analysis, investigation, summary_extra):
+    def _build_html(self, bounce_analysis, suspicious_patterns, load_analysis, investigation, summary_extra, search_analyses=None):
         esc = lambda value: html.escape(str(value), quote=True)
         investigation = investigation or {}
         security = investigation.get("security", {})
@@ -555,6 +617,31 @@ class PdfReporter:
                 </div>
             </section>
         """)
+
+        if search_analyses:
+            parts.append("""
+                <section>
+                    <h2>Поисковый трафик</h2>
+                    <table>
+                        <thead><tr><th>Источник</th><th>Запросов</th><th>Доля</th><th>Сессий</th><th>Отказов</th><th>Bounce Rate</th></tr></thead>
+                        <tbody>
+            """)
+            for engine_key, analysis in search_analyses.items():
+                engine_name = analysis.get("engine_name", engine_key.capitalize())
+                total = f"{_search_total(engine_key, analysis):,}"
+                sessions = f"{analysis.get('sessions', 0):,}"
+                bounces = f"{analysis.get('bounces', 0):,}"
+                parts.append(
+                    "<tr>"
+                    f"<td>{esc(engine_name)}</td>"
+                    f"<td>{esc(total)}</td>"
+                    f"<td>{_search_share(engine_key, analysis):.2f}%</td>"
+                    f"<td>{esc(sessions)}</td>"
+                    f"<td>{esc(bounces)}</td>"
+                    f"<td>{analysis.get('bounce_rate', 0):.2f}%</td>"
+                    "</tr>"
+                )
+            parts.append("</tbody></table></section>")
 
         if investigation.get("conclusion"):
             parts.append(f"""

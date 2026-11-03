@@ -21,7 +21,19 @@ from . import cache as cache_mod
 class DirectTrafficAnalyzer:
     """Анализатор прямого трафика"""
     
-    def __init__(self, log_path, domain='auto', start_date=None, end_date=None, use_geoip=True, log_files=None, verbose=False, max_entries=None, use_cache=True, cache_dir=None):
+    PATH_MODES = ('prefix', 'exact', 'contains')
+    KNOWN_SEARCH_ENGINES = {
+        'google': 'Google',
+        'yandex': 'Yandex',
+        'bing': 'Bing',
+        'mailru': 'Mail.ru',
+        'duckduckgo': 'DuckDuckGo',
+        'rambler': 'Rambler',
+        'yahoo': 'Yahoo',
+        'baidu': 'Baidu',
+    }
+
+    def __init__(self, log_path, domain='auto', start_date=None, end_date=None, use_geoip=True, log_files=None, verbose=False, max_entries=None, use_cache=True, cache_dir=None, path_filter=None, path_mode='prefix', geoip_db=None, geoip_cache=None):
         self.log_path = Path(log_path)
         self.log_files = [Path(p) for p in log_files] if log_files else self._resolve_log_files(self.log_path)
         self.domain_input = domain
@@ -29,6 +41,11 @@ class DirectTrafficAnalyzer:
         self.domain_source = 'аргумент --domain' if self.domain else 'auto'
         self.start_date = start_date
         self.end_date = end_date
+        self.path_filter = self._normalize_path_filter(path_filter) if path_filter else None
+        self.path_mode = (path_mode or 'prefix').lower()
+        if self.path_mode not in self.PATH_MODES:
+            print(f"Ошибка: неизвестный --path-mode={path_mode!r}. Допустимо: {', '.join(self.PATH_MODES)}")
+            sys.exit(1)
         self.use_geoip = use_geoip
         self.verbose = verbose
         self.max_entries = max_entries  # ограничение по числу записей (для экономии памяти)
@@ -37,15 +54,68 @@ class DirectTrafficAnalyzer:
         self.entries = []
         self.direct_traffic_count = 0
         self.google_traffic_count = 0
+        self.yandex_traffic_count = 0
         self.bounce_session_keys = set()
-        self.geo_analyzer = GeoIPAnalyzer(use_api=use_geoip, verbose=verbose) if use_geoip else None
+        cache_dir_resolved = cache_mod.get_cache_dir(self.log_path, self.cache_dir)
+        geoip_cache_file = geoip_cache or (cache_dir_resolved / "geoip_cache.db")
+        self.geo_analyzer = GeoIPAnalyzer(
+            use_api=use_geoip,
+            verbose=verbose,
+            cache_db_path=geoip_cache_file,
+            mmdb_path=geoip_db
+        ) if use_geoip else None
         self.ua_analyzer = UserAgentAnalyzer()
+
+    @staticmethod
+    def _normalize_path_filter(path):
+        """Нормализует --path: принимает путь или полный URL, возвращает path."""
+        path = (path or '').strip()
+        if not path:
+            return None
+        if path.startswith(('http://', 'https://')):
+            path = urlparse(path).path or '/'
+        # Убираем query/fragment, если передали path?x=1
+        path = path.split('?', 1)[0].split('#', 1)[0]
+        if not path.startswith('/'):
+            path = '/' + path
+        return path
+
+    def _entry_path(self, entry):
+        """Возвращает path из URL записи (без query)."""
+        raw = entry.get('url', '') or ''
+        try:
+            return urlparse(raw).path or raw.split('?', 1)[0]
+        except ValueError:
+            return raw.split('?', 1)[0]
+
+    def _entry_matches_path(self, entry):
+        """Проверяет, подходит ли запись под фильтр --path."""
+        if not self.path_filter:
+            return True
+        entry_path = self._entry_path(entry)
+        filt = self.path_filter
+        mode = self.path_mode
+
+        if mode == 'contains':
+            raw = entry.get('url', '') or ''
+            return filt in entry_path or filt in raw
+
+        filt_norm = filt.rstrip('/') or '/'
+        path_norm = entry_path.rstrip('/') or '/'
+
+        if mode == 'exact':
+            return path_norm == filt_norm
+
+        # prefix: страница и вложенные пути / варианты со слэшем
+        return path_norm == filt_norm or path_norm.startswith(filt_norm + '/')
 
     def _cache_key(self):
         """Разделяет кэш по параметрам, влияющим на состав распарсенных записей."""
         parts = [
             f"start={self.start_date.isoformat() if self.start_date else ''}",
             f"end={self.end_date.isoformat() if self.end_date else ''}",
+            f"path={self.path_filter or ''}",
+            f"path_mode={self.path_mode if self.path_filter else ''}",
         ]
         if not any(part.split("=", 1)[1] for part in parts):
             return None
@@ -110,13 +180,9 @@ class DirectTrafficAnalyzer:
         """Пытается определить домен сайта по referer-ам"""
         hosts = []
         for entry in self.entries:
-            ref = entry.get('referer', '')
-            if not ref or ref == '-':
-                continue
-            parsed = urlparse(ref)
-            host = parsed.hostname
+            host = self._referer_host(entry.get('referer', ''))
             if host and not self._is_ip(host):
-                hosts.append(host.lower())
+                hosts.append(host)
         return hosts
     
     def _infer_domain(self):
@@ -171,20 +237,66 @@ class DirectTrafficAnalyzer:
             return False
         return True
 
-    def _is_google_referer(self, referer):
-        """Проверяет, что referer пришёл с домена google.* или его поддомена."""
+    def _referer_host(self, referer):
+        """Возвращает нормализованный host из referer."""
         if not referer or referer == '-':
-            return False
-        parsed = urlparse(referer)
-        host = (parsed.hostname or '').lower().strip('.')
+            return ''
+        try:
+            parsed = urlparse(referer)
+        except ValueError:
+            return ''
+        return (parsed.hostname or '').lower().strip('.')
+
+    def _is_search_referer(self, referer, engine):
+        """Проверяет, что referer пришёл из поддерживаемой поисковой системы."""
+        host = self._referer_host(referer)
         if not host:
             return False
         labels = host.split('.')
-        return 'google' in labels and not host.endswith('googleusercontent.com')
+        engine = engine.lower()
+        if engine == 'google':
+            return 'google' in labels and not host.endswith('googleusercontent.com')
+        if engine == 'yandex':
+            return (
+                'yandex' in labels
+                or host == 'ya.ru'
+                or host.endswith('.ya.ru')
+            )
+        if engine == 'bing':
+            return 'bing' in labels or host == 'bing.com' or host.endswith('.bing.com')
+        if engine in ('mailru', 'mail.ru'):
+            return 'mail.ru' in host or host.endswith('.mail.ru')
+        if engine in ('duckduckgo', 'ddg'):
+            return 'duckduckgo' in labels or host.endswith('duckduckgo.com')
+        if engine == 'rambler':
+            return 'rambler' in labels or host.endswith('rambler.ru')
+        if engine == 'yahoo':
+            return 'yahoo' in labels or host.endswith('yahoo.com')
+        if engine == 'baidu':
+            return 'baidu' in labels or host.endswith('baidu.com')
+        return False
+
+    def detect_search_engine(self, referer):
+        """Определяет, к какому поисковику относится referer (или None)."""
+        host = self._referer_host(referer)
+        if not host:
+            return None
+        for engine_key in self.KNOWN_SEARCH_ENGINES:
+            if self._is_search_referer(referer, engine_key):
+                return engine_key
+        return None
+
+    def _is_google_referer(self, referer):
+        """Проверяет, что referer пришёл с домена google.* или его поддомена."""
+        return self._is_search_referer(referer, 'google')
 
     def _is_google_entry(self, entry):
         """Проверяет запрос с реферером Google."""
         return self._is_google_referer(entry.get('referer', ''))
+
+    def _is_yandex_entry(self, entry):
+        """Проверяет запрос с реферером Yandex."""
+        return self._is_search_referer(entry.get('referer', ''), 'yandex')
     
     def _flush_batch(self, batch, db_path):
         if not batch:
@@ -213,6 +325,8 @@ class DirectTrafficAnalyzer:
             if not batch:
                 break
             for e in batch:
+                if not self._entry_matches_path(e):
+                    continue
                 self.entries.append(e)
                 load_count += 1
                 if limit and load_count >= limit:
@@ -232,6 +346,8 @@ class DirectTrafficAnalyzer:
             print(f"Фильтр: с {self.start_date.strftime('%Y-%m-%d')}")
         if self.end_date:
             print(f"Фильтр: по {self.end_date.strftime('%Y-%m-%d')}")
+        if self.path_filter:
+            print(f"Фильтр страницы: {self.path_filter} (режим: {self.path_mode})")
         if self.max_entries:
             print(f"Лимит записей: {self.max_entries:,} (для экономии памяти)")
         
@@ -291,6 +407,9 @@ class DirectTrafficAnalyzer:
                             if self.end_date and entry['timestamp'] > self.end_date:
                                 skipped_count += 1
                                 continue
+                            if not self._entry_matches_path(entry):
+                                skipped_count += 1
+                                continue
                             if use_cache:
                                 batch.append(entry)
                                 if len(batch) >= cache_mod.BATCH_SIZE:
@@ -340,14 +459,25 @@ class DirectTrafficAnalyzer:
         self.direct_traffic_count = sum(1 for entry in self.entries if self._is_direct_entry(entry))
         print(f"Прямых заходов: {self.direct_traffic_count}")
 
-    def analyze_google_traffic(self):
-        """Анализирует трафик, у которого referer указывает на Google."""
-        print("\nАнализ трафика из Google...")
+    def analyze_search_engine_traffic(self, engine_name):
+        """Анализирует трафик, у которого referer указывает на поисковую систему."""
+        engine_key = engine_name.lower()
+        display_name = self.KNOWN_SEARCH_ENGINES.get(engine_key, engine_name.capitalize())
+        print(f"\nАнализ трафика из {display_name}...")
 
-        google_entries = [entry for entry in self.entries if self._is_google_entry(entry)]
-        self.google_traffic_count = len(google_entries)
+        search_entries = [
+            entry for entry in self.entries
+            if self._is_search_referer(entry.get('referer', ''), engine_key)
+        ]
+        traffic_count = len(search_entries)
+        if engine_key == 'google':
+            self.google_traffic_count = traffic_count
+        elif engine_key == 'yandex':
+            self.yandex_traffic_count = traffic_count
 
-        daily_stats = defaultdict(lambda: {'total_requests': 0, 'google_requests': 0, 'bounces': 0})
+        request_key = f'{engine_key}_requests'
+        share_key = f'{engine_key}_share'
+        daily_stats = defaultdict(lambda: {'total_requests': 0, request_key: 0, 'bounces': 0})
         for entry in self.entries:
             day = entry['timestamp'].date().isoformat()
             daily_stats[day]['total_requests'] += 1
@@ -359,9 +489,9 @@ class DirectTrafficAnalyzer:
         status_counter = Counter()
         samples = []
 
-        for entry in google_entries:
+        for entry in search_entries:
             day = entry['timestamp'].date().isoformat()
-            daily_stats[day]['google_requests'] += 1
+            daily_stats[day][request_key] += 1
             key = f"{entry['ip']}|{entry['user_agent']}"
             sessions[key]['entries'].append(entry)
             referer_counter[entry.get('referer', '-')] += 1
@@ -403,28 +533,33 @@ class DirectTrafficAnalyzer:
         daily_rows = []
         for day in sorted(daily_stats.keys()):
             d = daily_stats[day]
-            google_share = (d['google_requests'] / d['total_requests'] * 100) if d['total_requests'] else 0
-            bounce_rate = (d['bounces'] / d['google_requests'] * 100) if d['google_requests'] else 0
-            daily_rows.append({
+            engine_share = (d[request_key] / d['total_requests'] * 100) if d['total_requests'] else 0
+            bounce_rate = (d['bounces'] / d[request_key] * 100) if d[request_key] else 0
+            row = {
                 'date': day,
                 'total_requests': d['total_requests'],
-                'google_requests': d['google_requests'],
-                'google_share': google_share,
+                request_key: d[request_key],
+                share_key: engine_share,
+                'search_requests': d[request_key],
+                'search_share': engine_share,
                 'bounces': d['bounces'],
                 'bounce_rate': bounce_rate,
-            })
+            }
+            daily_rows.append(row)
 
         total_entries = len(self.entries)
-        google_share = (self.google_traffic_count / total_entries * 100) if total_entries else 0
-        bounce_rate = (bounce_count / self.google_traffic_count * 100) if self.google_traffic_count else 0
+        engine_share = (traffic_count / total_entries * 100) if total_entries else 0
+        bounce_rate = (bounce_count / traffic_count * 100) if traffic_count else 0
 
-        print(f"Запросов с Google referer: {self.google_traffic_count} ({google_share:.2f}% от всех записей)")
-        print(f"Google-сессий: {len(session_entries)}")
-        print(f"Отказов Google-трафика: {bounce_count} ({bounce_rate:.2f}%)")
+        print(f"Запросов с {display_name} referer: {traffic_count} ({engine_share:.2f}% от всех записей)")
+        print(f"{display_name}-сессий: {len(session_entries)}")
+        print(f"Отказов {display_name}-трафика: {bounce_count} ({bounce_rate:.2f}%)")
 
-        return {
-            'total_google': self.google_traffic_count,
-            'google_share': google_share,
+        result = {
+            'engine': engine_key,
+            'engine_name': display_name,
+            'total': traffic_count,
+            'share': engine_share,
             'sessions': len(session_entries),
             'bounce_sessions': len(bounce_sessions),
             'bounces': bounce_count,
@@ -436,6 +571,31 @@ class DirectTrafficAnalyzer:
             'daily_stats': daily_rows,
             'sample_entries': samples,
         }
+        result[f'total_{engine_key}'] = traffic_count
+        result[f'{engine_key}_share'] = engine_share
+        return result
+
+    def analyze_google_traffic(self):
+        """Анализирует трафик, у которого referer указывает на Google."""
+        return self.analyze_search_engine_traffic('google')
+
+    def analyze_yandex_traffic(self):
+        """Анализирует трафик, у которого referer указывает на Yandex."""
+        return self.analyze_search_engine_traffic('yandex')
+
+    def analyze_all_search_engines(self):
+        """Анализирует все обнаруженные поисковые системы (Google, Yandex и другие при наличии трафика)."""
+        analyses = {
+            'google': self.analyze_google_traffic(),
+            'yandex': self.analyze_yandex_traffic(),
+        }
+        for engine_key in self.KNOWN_SEARCH_ENGINES:
+            if engine_key in ('google', 'yandex'):
+                continue
+            has_traffic = any(self._is_search_referer(e.get('referer', ''), engine_key) for e in self.entries)
+            if has_traffic:
+                analyses[engine_key] = self.analyze_search_engine_traffic(engine_key)
+        return analyses
         
     def analyze_bounce_rate(self):
         """Анализирует отказы (bounce rate)"""
@@ -740,7 +900,12 @@ class DirectTrafficAnalyzer:
             ('credential scan', ['.aws/credentials', 'id_rsa', '.ssh', 'credentials', 'password', 'passwd']),
             ('wordpress scan', ['wp-login', 'wp-admin', 'wp-config', 'xmlrpc.php', 'wp-content', 'wp-includes']),
             ('php shell scan', ['shell.php', 'ws80.php', 'wso.php', 'fm.php', 'sf.php', 'alfa.php', 'c99.php', 'r57.php']),
-            ('admin/login scan', ['/admin', '/login', '/manager', '/bitrix/admin', '/phpmyadmin']),
+            ('db admin scan', ['phpmyadmin', 'adminer', 'pma', 'myadmin', 'sqladmin', 'dbadmin']),
+            ('bitrix probe', ['/bitrix/tools/', '/bitrix/components/', '/bitrix/services/', '/bitrix/modules/']),
+            ('spring/actuator scan', ['/actuator', '/heapdump', '/jolokia', '/trace', '/mappings']),
+            ('docker/k8s/api scan', ['/v2/_catalog', '/v1.24/containers', '/api/v1/namespaces', '/kube-system', '/metrics']),
+            ('backup/archive probe', ['.sql', '.bak', '.tar.gz', '.zip', '.7z', 'backup.', 'dump.sql', 'db.sql']),
+            ('admin/login scan', ['/admin', '/login', '/manager', '/bitrix/admin']),
             ('tech file scan', ['.git', '.svn', '.hg', '.dockerenv', 'phpinfo', 'phpversion', 'server-status']),
             ('encoded/probing URL', ['%2e', '%61', '%63', '::$data']),
         ]
@@ -860,7 +1025,9 @@ class DirectTrafficAnalyzer:
             payloads = self._detect_payload_patterns(url)
             is_sensitive = category in {
                 'env/config scan', 'credential scan', 'wordpress scan',
-                'php shell scan', 'admin/login scan', 'tech file scan'
+                'php shell scan', 'admin/login scan', 'tech file scan',
+                'spring/actuator scan', 'docker/k8s/api scan', 'db admin scan',
+                'backup/archive probe', 'bitrix probe'
             }
 
             if is_sensitive:
@@ -939,6 +1106,11 @@ class DirectTrafficAnalyzer:
             'php shell scan': 'Execution / Webshell Discovery',
             'admin/login scan': 'Initial Access',
             'tech file scan': 'Discovery',
+            'spring/actuator scan': 'Discovery / Credential Access',
+            'docker/k8s/api scan': 'Discovery',
+            'db admin scan': 'Initial Access',
+            'backup/archive probe': 'Discovery / Collection',
+            'bitrix probe': 'Initial Access',
             'encoded/probing URL': 'Defense Evasion / Discovery',
             'generic php probe': 'Reconnaissance',
             'generic probing': 'Reconnaissance',
@@ -952,6 +1124,8 @@ class DirectTrafficAnalyzer:
             'Initial Access': ('TA0001', 'Exploit Public-Facing Application / Valid Accounts'),
             'Execution / Webshell Discovery': ('TA0002', 'Web Shell / Command and Scripting Interpreter'),
             'Discovery': ('TA0007', 'File and Directory Discovery'),
+            'Discovery / Credential Access': ('TA0007/TA0006', 'Exploitation for Credential Access / Discovery'),
+            'Discovery / Collection': ('TA0007/TA0009', 'Data from Information Repositories / Discovery'),
             'Defense Evasion / Discovery': ('TA0005/TA0007', 'Obfuscated Files or Information / Discovery'),
         }
         return mapping.get(stage, ('TA0043', 'Active Scanning'))
@@ -966,6 +1140,8 @@ class DirectTrafficAnalyzer:
             ('Path traversal', ['../', '..%2f', '%2e%2e', '/etc/passwd', 'boot.ini']),
             ('Command injection', [';cat ', '|cat ', 'wget http', 'curl http', 'bash -c', 'cmd.exe', '/bin/sh']),
             ('LFI/RFI', ['?file=', '&file=', '?page=http', '&page=http', 'php://', 'expect://', 'data://']),
+            ('Log4j / JNDI injection', ['${jndi:', '${base64:', '${lower:']),
+            ('SSTI template injection', ['{{7*7}}', '${7*7}', '<%= 7*7 %>']),
             ('Scanner signature', ['sqlmap', 'acunetix', 'nikto', 'nuclei', 'wpscan', 'nessus']),
         ]
         found = []
@@ -1240,7 +1416,7 @@ class DirectTrafficAnalyzer:
         rules.append({
             'type': 'nginx sensitive paths',
             'description': 'Закрыть типовые пути, по которым ходят сканеры конфигов и секретов.',
-            'rule': 'location ~* "(\\.env|\\.git|\\.svn|\\.aws|wp-config|database\\.yml|phpinfo|phpversion)" {\n    deny all;\n}',
+            'rule': 'location ~* "(\\.env|\\.git|\\.svn|\\.aws|wp-config|database\\.yml|phpinfo|phpversion|actuator|adminer|dump\\.sql)" {\n    deny all;\n}',
         })
         rules.append({
             'type': 'nginx rate limit',
@@ -1549,36 +1725,152 @@ class DirectTrafficAnalyzer:
         
         return comparison
 
+    def analyze_page_traffic(self):
+        """Метрики по отфильтрованной странице: referer/UA/IP/status — полезнее bounce на одном URL."""
+        if not self.path_filter or not self.entries:
+            return None
+
+        total = len(self.entries)
+        unique_ips = set()
+        status_counter = Counter()
+        referer_counter = Counter()
+        ua_counter = Counter()
+        ip_counter = Counter()
+        method_counter = Counter()
+
+        empty_referer = 0
+        google_referer = 0
+        yandex_referer = 0
+        other_referer = 0
+        bot_hits = 0
+        empty_ua = 0
+
+        for entry in self.entries:
+            ip = entry.get('ip', '-')
+            ua = entry.get('user_agent', '-') or '-'
+            referer = entry.get('referer', '-') or '-'
+            status = entry.get('status', 0)
+            method = entry.get('method', '-')
+
+            unique_ips.add(ip)
+            status_counter[status] += 1
+            referer_counter[referer] += 1
+            ua_counter[ua] += 1
+            ip_counter[ip] += 1
+            method_counter[method] += 1
+
+            if referer in ('', '-'):
+                empty_referer += 1
+            elif self._is_search_referer(referer, 'google'):
+                google_referer += 1
+            elif self._is_search_referer(referer, 'yandex'):
+                yandex_referer += 1
+            else:
+                other_referer += 1
+
+            if ua in ('', '-'):
+                empty_ua += 1
+            parsed_ua = self.ua_analyzer.parse_user_agent(ua)
+            if parsed_ua.get('is_bot'):
+                bot_hits += 1
+
+        def pct(n):
+            return (n / total * 100) if total else 0.0
+
+        return {
+            'path': self.path_filter,
+            'path_mode': self.path_mode,
+            'total_hits': total,
+            'unique_ips': len(unique_ips),
+            'hits_per_ip': round(total / len(unique_ips), 2) if unique_ips else 0,
+            'status_codes': status_counter.most_common(20),
+            'methods': method_counter.most_common(10),
+            'referer_breakdown': {
+                'empty': empty_referer,
+                'empty_share': round(pct(empty_referer), 2),
+                'google': google_referer,
+                'google_share': round(pct(google_referer), 2),
+                'yandex': yandex_referer,
+                'yandex_share': round(pct(yandex_referer), 2),
+                'other': other_referer,
+                'other_share': round(pct(other_referer), 2),
+            },
+            'bot_hits': bot_hits,
+            'bot_share': round(pct(bot_hits), 2),
+            'empty_ua_hits': empty_ua,
+            'empty_ua_share': round(pct(empty_ua), 2),
+            'top_ips': ip_counter.most_common(30),
+            'top_referers': referer_counter.most_common(30),
+            'top_user_agents': ua_counter.most_common(30),
+            'note': (
+                'На одной странице Bounce Rate почти всегда высокий (один хит = отказ). '
+                'Смотрите hits, unique IP, referer mix, bot UA и топ IP.'
+            ),
+        }
+
     def _slugify_filename(self, filename):
         """Создает безопасное имя файла"""
         return re.sub(r'[^a-z0-9]+', '_', filename.lower()).strip('_')
 
-    def print_summary(self, bounce_analysis, suspicious_patterns, load_analysis, google_analysis=None):
+    def print_summary(self, bounce_analysis, suspicious_patterns, load_analysis, google_analysis=None, yandex_analysis=None, search_analyses=None, page_analysis=None):
         """Выводит сводку в консоль"""
         print("\n" + "="*50)
         print("СВОДКА")
         print("="*50)
         
         print(f"\nАнализ для домена: {self.domain} (источник: {self.domain_source})")
+        if self.path_filter:
+            print(f"Страница: {self.path_filter} (режим: {self.path_mode})")
         print(f"Всего записей обработано: {len(self.entries)}")
+
+        if page_analysis:
+            print("\nТРАФИК СТРАНИЦЫ")
+            print(f"Хитов: {page_analysis['total_hits']:,}")
+            print(f"Уникальных IP: {page_analysis['unique_ips']:,}")
+            print(f"Хитов на IP: {page_analysis['hits_per_ip']}")
+            rb = page_analysis['referer_breakdown']
+            print(
+                f"Referer: empty={rb['empty_share']}% | "
+                f"Google={rb['google_share']}% | "
+                f"Yandex={rb['yandex_share']}% | "
+                f"other={rb['other_share']}%"
+            )
+            print(f"Bot-like UA: {page_analysis['bot_hits']:,} ({page_analysis['bot_share']}%)")
+            print(f"Пустой UA: {page_analysis['empty_ua_hits']:,} ({page_analysis['empty_ua_share']}%)")
+            if page_analysis.get('top_ips'):
+                print("Топ IP:")
+                for ip, count in page_analysis['top_ips'][:5]:
+                    print(f"  - {ip}: {count}")
         
         print("\nОТКАЗЫ (BOUNCE RATE)")
+        if self.path_filter:
+            print("(на одной странице метрика обычно завышена)")
         print(f"Всего прямых заходов: {bounce_analysis['total_direct']}")
         print(f"Отказов: {bounce_analysis['bounces']}")
         print(f"Bounce Rate: {bounce_analysis['bounce_rate']:.2f}%")
         print(f"Прямых сессий: {bounce_analysis.get('direct_sessions', 0)}")
         print(f"Сессий с отказом: {bounce_analysis.get('bounce_sessions', 0)}")
 
-        if google_analysis is not None:
-            print("\nGOOGLE TRAFFIC (REFERER GOOGLE)")
-            print(f"Запросов с Google referer: {google_analysis.get('total_google', 0)}")
-            print(f"Доля от всех запросов: {google_analysis.get('google_share', 0):.2f}%")
-            print(f"Google-сессий: {google_analysis.get('sessions', 0)}")
-            print(f"Отказов Google-трафика: {google_analysis.get('bounces', 0)}")
-            print(f"Bounce Rate Google-трафика: {google_analysis.get('bounce_rate', 0):.2f}%")
-            top_urls = google_analysis.get('top_urls', [])[:5]
+        if search_analyses is None:
+            search_analyses = {}
+            if google_analysis is not None:
+                search_analyses['google'] = google_analysis
+            if yandex_analysis is not None:
+                search_analyses['yandex'] = yandex_analysis
+
+        for engine_key, analysis in search_analyses.items():
+            if analysis is None:
+                continue
+            engine_name = analysis.get('engine_name', engine_key.capitalize())
+            print(f"\n{engine_name.upper()} TRAFFIC (REFERER {engine_name.upper()})")
+            print(f"Запросов с {engine_name} referer: {analysis.get('total', analysis.get(f'total_{engine_key}', 0))}")
+            print(f"Доля от всех запросов: {analysis.get('share', analysis.get(f'{engine_key}_share', 0)):.2f}%")
+            print(f"{engine_name}-сессий: {analysis.get('sessions', 0)}")
+            print(f"Отказов {engine_name}-трафика: {analysis.get('bounces', 0)}")
+            print(f"Bounce Rate {engine_name}-трафика: {analysis.get('bounce_rate', 0):.2f}%")
+            top_urls = analysis.get('top_urls', [])[:5]
             if top_urls:
-                print("Топ URL из Google:")
+                print(f"Топ URL из {engine_name}:")
                 for url, count in top_urls:
                     print(f"  - {url}: {count}")
         

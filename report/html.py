@@ -2,15 +2,36 @@
 from datetime import datetime
 import html
 
+
+def _normalize_search_analyses(search_analyses=None, google_analysis=None, yandex_analysis=None):
+    if search_analyses is not None:
+        return {k: v for k, v in search_analyses.items() if v}
+    result = {}
+    if google_analysis:
+        result['google'] = google_analysis
+    if yandex_analysis:
+        result['yandex'] = yandex_analysis
+    return result
+
+
+def _search_total(engine_key, analysis):
+    return analysis.get('total', analysis.get(f'total_{engine_key}', 0))
+
+
+def _search_share(engine_key, analysis):
+    return analysis.get('share', analysis.get(f'{engine_key}_share', 0))
+
+
 class HtmlReporter:
     """Генератор отчетов в HTML"""
     
     def __init__(self, output_path):
         self.output_path = output_path.replace('.xlsx', '.html')
         
-    def generate(self, bounce_analysis, suspicious_patterns, load_analysis=None, summary_extra=None, investigation=None, google_analysis=None):
+    def generate(self, bounce_analysis, suspicious_patterns, load_analysis=None, summary_extra=None, investigation=None, google_analysis=None, yandex_analysis=None, search_analyses=None):
         """Генерирует HTML отчет"""
         print(f"\nГенерация HTML отчета: {self.output_path}")
+        search_analyses = _normalize_search_analyses(search_analyses, google_analysis, yandex_analysis)
 
         def esc(value):
             return html.escape(str(value), quote=True)
@@ -25,11 +46,12 @@ class HtmlReporter:
             ('Сессий с отказом', bounce_analysis.get('bounce_sessions', 0)),
         ]
 
-        if google_analysis:
+        for engine_key, analysis in search_analyses.items():
+            engine_name = analysis.get('engine_name', engine_key.capitalize())
             summary_rows.extend([
-                ('Запросов с Google referer', google_analysis.get('total_google', 0)),
-                ('Доля Google referer', f"{google_analysis.get('google_share', 0):.2f}%"),
-                ('Google Bounce Rate', f"{google_analysis.get('bounce_rate', 0):.2f}%"),
+                (f'Запросов с {engine_name} referer', _search_total(engine_key, analysis)),
+                (f'Доля {engine_name} referer', f"{_search_share(engine_key, analysis):.2f}%"),
+                (f'{engine_name} Bounce Rate', f"{analysis.get('bounce_rate', 0):.2f}%"),
             ])
         
         if summary_extra:
@@ -87,9 +109,10 @@ class HtmlReporter:
                 </div>
         """
 
-        if google_analysis:
+        for engine_key, analysis in search_analyses.items():
+            engine_name = analysis.get('engine_name', engine_key.capitalize())
             html_content += f"""
-                <h2>Google traffic (referer Google)</h2>
+                <h2>{esc(engine_name)} traffic (referer {esc(engine_name)})</h2>
                 <table>
                     <thead>
                         <tr>
@@ -98,34 +121,34 @@ class HtmlReporter:
                         </tr>
                     </thead>
                     <tbody>
-                        <tr><td>Запросов с Google referer</td><td>{esc(google_analysis.get('total_google', 0))}</td></tr>
-                        <tr><td>Доля от всех запросов</td><td>{google_analysis.get('google_share', 0):.2f}%</td></tr>
-                        <tr><td>Google-сессий</td><td>{esc(google_analysis.get('sessions', 0))}</td></tr>
-                        <tr><td>Отказов Google-трафика</td><td>{esc(google_analysis.get('bounces', 0))}</td></tr>
-                        <tr><td>Bounce Rate Google-трафика</td><td>{google_analysis.get('bounce_rate', 0):.2f}%</td></tr>
+                        <tr><td>Запросов с {esc(engine_name)} referer</td><td>{esc(_search_total(engine_key, analysis))}</td></tr>
+                        <tr><td>Доля от всех запросов</td><td>{_search_share(engine_key, analysis):.2f}%</td></tr>
+                        <tr><td>{esc(engine_name)}-сессий</td><td>{esc(analysis.get('sessions', 0))}</td></tr>
+                        <tr><td>Отказов {esc(engine_name)}-трафика</td><td>{esc(analysis.get('bounces', 0))}</td></tr>
+                        <tr><td>Bounce Rate {esc(engine_name)}-трафика</td><td>{analysis.get('bounce_rate', 0):.2f}%</td></tr>
                     </tbody>
                 </table>
             """
 
-            if google_analysis.get('top_urls'):
+            if analysis.get('top_urls'):
                 html_content += """
-                <h3>Топ URL из Google</h3>
+                <h3>Топ URL из """ + esc(engine_name) + """</h3>
                 <table>
                     <thead><tr><th>URL</th><th>Запросов</th></tr></thead>
                     <tbody>
                 """
-                for url, count in google_analysis['top_urls'][:20]:
+                for url, count in analysis['top_urls'][:20]:
                     html_content += f"<tr><td>{esc(url)}</td><td>{esc(count)}</td></tr>"
                 html_content += "</tbody></table>"
 
-            if google_analysis.get('top_referers'):
+            if analysis.get('top_referers'):
                 html_content += """
-                <h3>Топ Google referer</h3>
+                <h3>Топ """ + esc(engine_name) + """ referer</h3>
                 <table>
                     <thead><tr><th>Referer</th><th>Запросов</th></tr></thead>
                     <tbody>
                 """
-                for referer, count in google_analysis['top_referers'][:20]:
+                for referer, count in analysis['top_referers'][:20]:
                     html_content += f"<tr><td>{esc(referer)}</td><td>{esc(count)}</td></tr>"
                 html_content += "</tbody></table>"
 

@@ -21,6 +21,26 @@ def _safe_str(val, default=''):
     return str(val).strip() or default
 
 
+def _normalize_search_analyses(search_analyses=None, google_analysis=None, yandex_analysis=None):
+    """Возвращает поисковые срезы в едином формате для отчетов."""
+    if search_analyses is not None:
+        return {k: v for k, v in search_analyses.items() if v}
+    result = {}
+    if google_analysis:
+        result['google'] = google_analysis
+    if yandex_analysis:
+        result['yandex'] = yandex_analysis
+    return result
+
+
+def _search_total(engine_key, analysis):
+    return analysis.get('total', analysis.get(f'total_{engine_key}', 0))
+
+
+def _search_share(engine_key, analysis):
+    return analysis.get('share', analysis.get(f'{engine_key}_share', 0))
+
+
 def load_excel_for_ai(excel_path: str) -> dict:
     """Загружает данные из Excel-отчёта для передачи в AI анализатор.
     
@@ -36,9 +56,27 @@ def load_excel_for_ai(excel_path: str) -> dict:
     context = {
         'summary': {},
         'suspicious_ips': [],
+        'suspicious_user_agents': [],
         'country_stats': [],
         'datacenter_ips': [],
-        'load_anomalies': []
+        'load_anomalies': [],
+        'search_traffic': {},
+        'page_traffic': None,
+        'investigation': {
+            'conclusion': '',
+            'recommendations': [],
+            'ua_recommendations': [],
+            'rules': [],
+            'allowlist_notes': []
+        },
+        'security': {
+            'mitre_matrix': [],
+            'successful_sensitive': [],
+            'payload_summary': [],
+            'sensitive_summary': [],
+            'campaigns': [],
+            'manual_checklist': []
+        }
     }
     
     # Сводка
@@ -56,6 +94,48 @@ def load_excel_for_ai(excel_path: str) -> dict:
                 total = direct if direct is not None else (int(bounces or 0) + int(non_bounces or 0))
                 context['summary']['Всего записей в логе'] = total
     
+    if 'Страница сводка' in xl.sheet_names:
+        df = pd.read_excel(xl, sheet_name='Страница сводка')
+        page = {}
+        if 'Метрика' in df.columns and 'Значение' in df.columns:
+            for _, row in df.iterrows():
+                page[str(row['Метрика'])] = row['Значение']
+        context['page_traffic'] = {
+            'summary': page,
+            'top_ips': [],
+            'top_referers': [],
+            'top_user_agents': [],
+            'status_codes': [],
+        }
+        if 'Страница IP' in xl.sheet_names:
+            df = pd.read_excel(xl, sheet_name='Страница IP')
+            for _, row in df.iterrows():
+                context['page_traffic']['top_ips'].append({
+                    'ip': _safe_str(row.get('IP')),
+                    'count': _safe_int(row.get('Запросов')),
+                })
+        if 'Страница referers' in xl.sheet_names:
+            df = pd.read_excel(xl, sheet_name='Страница referers')
+            for _, row in df.iterrows():
+                context['page_traffic']['top_referers'].append({
+                    'referer': _safe_str(row.get('Referer')),
+                    'count': _safe_int(row.get('Запросов')),
+                })
+        if 'Страница UA' in xl.sheet_names:
+            df = pd.read_excel(xl, sheet_name='Страница UA')
+            for _, row in df.iterrows():
+                context['page_traffic']['top_user_agents'].append({
+                    'user_agent': _safe_str(row.get('User-Agent')),
+                    'count': _safe_int(row.get('Запросов')),
+                })
+        if 'Страница статусы' in xl.sheet_names:
+            df = pd.read_excel(xl, sheet_name='Страница статусы')
+            for _, row in df.iterrows():
+                context['page_traffic']['status_codes'].append({
+                    'status': _safe_str(row.get('Статус')),
+                    'count': _safe_int(row.get('Запросов')),
+                })
+
     # Подозрительные IP
     if 'Подозрительные IP' in xl.sheet_names:
         df = pd.read_excel(xl, sheet_name='Подозрительные IP')
@@ -120,6 +200,202 @@ def load_excel_for_ai(excel_path: str) -> dict:
                 'top_ips': {},
                 'top_urls': {}
             })
+
+    # Поисковый трафик: Google/Yandex листы имеют одинаковую структуру.
+    for engine_name in ('Google', 'Yandex'):
+        engine_key = engine_name.lower()
+        daily_sheet = f'{engine_name} по датам'
+        traffic = {
+            'engine_name': engine_name,
+            'daily_stats': [],
+            'top_urls': [],
+            'top_referers': [],
+            'top_ips': [],
+            'total': 0,
+            'share': 0.0,
+            'sessions': 0,
+            'bounces': 0,
+            'bounce_rate': 0.0,
+        }
+        if daily_sheet in xl.sheet_names:
+            df = pd.read_excel(xl, sheet_name=daily_sheet)
+            request_col = f'Запросов с {engine_name} referer'
+            share_col = f'Доля {engine_name} referer (%)'
+            bounce_col = f'Отказов {engine_name}-трафика'
+            rate_col = f'Bounce Rate {engine_name}-трафика (%)'
+            for _, row in df.iterrows():
+                share_raw = _safe_str(row.get(share_col), '0').replace('%', '').replace(',', '.')
+                rate_raw = _safe_str(row.get(rate_col), '0').replace('%', '').replace(',', '.')
+                try:
+                    share = float(share_raw)
+                except ValueError:
+                    share = 0.0
+                try:
+                    rate = float(rate_raw)
+                except ValueError:
+                    rate = 0.0
+                requests = _safe_int(row.get(request_col))
+                bounces = _safe_int(row.get(bounce_col))
+                traffic['daily_stats'].append({
+                    'date': _safe_str(row.get('Дата')),
+                    'total_requests': _safe_int(row.get('Всего запросов')),
+                    f'{engine_key}_requests': requests,
+                    f'{engine_key}_share': share,
+                    'search_requests': requests,
+                    'search_share': share,
+                    'bounces': bounces,
+                    'bounce_rate': rate,
+                })
+                traffic['total'] += requests
+                traffic['bounces'] += bounces
+            if traffic['total']:
+                total_requests = sum(row.get('total_requests', 0) for row in traffic['daily_stats'])
+                traffic['share'] = (traffic['total'] / total_requests * 100) if total_requests else 0.0
+                traffic['bounce_rate'] = traffic['bounces'] / traffic['total'] * 100
+                traffic[f'total_{engine_key}'] = traffic['total']
+                traffic[f'{engine_key}_share'] = traffic['share']
+
+        if f'{engine_name} URL' in xl.sheet_names:
+            df = pd.read_excel(xl, sheet_name=f'{engine_name} URL')
+            traffic['top_urls'] = [
+                (_safe_str(row.get('URL')), _safe_int(row.get('Количество запросов')))
+                for _, row in df.iterrows()
+            ]
+        if f'{engine_name} referers' in xl.sheet_names:
+            df = pd.read_excel(xl, sheet_name=f'{engine_name} referers')
+            traffic['top_referers'] = [
+                (_safe_str(row.get('Referer')), _safe_int(row.get('Количество запросов')))
+                for _, row in df.iterrows()
+            ]
+        if f'{engine_name} IP' in xl.sheet_names:
+            df = pd.read_excel(xl, sheet_name=f'{engine_name} IP')
+            traffic['top_ips'] = [
+                (_safe_str(row.get('IP')), _safe_int(row.get('Количество запросов')))
+                for _, row in df.iterrows()
+            ]
+        if traffic['total'] or traffic['top_urls'] or traffic['top_referers']:
+            context['search_traffic'][engine_key] = traffic
+
+    # Investigation/security листы для более доказательного AI-отчета.
+    if 'Заключение' in xl.sheet_names:
+        df = pd.read_excel(xl, sheet_name='Заключение')
+        if not df.empty:
+            context['investigation']['conclusion'] = _safe_str(df.iloc[0].get('Заключение'))
+
+    if 'Рекомендации IP' in xl.sheet_names:
+        df = pd.read_excel(xl, sheet_name='Рекомендации IP')
+        for _, row in df.iterrows():
+            context['investigation']['recommendations'].append({
+                'ip': _safe_str(row.get('IP')),
+                'action': _safe_str(row.get('Действие')),
+                'severity': _safe_str(row.get('Критичность')),
+                'bounce_count': _safe_int(row.get('Отказов')),
+                'score': _safe_int(row.get('Score')),
+                'country': _safe_str(row.get('Страна')),
+                'isp': _safe_str(row.get('Провайдер')),
+                'is_datacenter': _safe_str(row.get('Датацентр')).lower() == 'да',
+                'attack_categories': _safe_str(row.get('Категории атак')),
+                'reason': _safe_str(row.get('Причина')),
+                'sample_urls': _safe_str(row.get('Примеры URL')),
+            })
+
+    if 'Рекомендации UA' in xl.sheet_names:
+        df = pd.read_excel(xl, sheet_name='Рекомендации UA')
+        for _, row in df.iterrows():
+            context['investigation']['ua_recommendations'].append({
+                'user_agent': _safe_str(row.get('User-Agent')),
+                'action': _safe_str(row.get('Действие')),
+                'bounce_count': _safe_int(row.get('Отказов')),
+                'unique_ips': _safe_int(row.get('Уникальных IP')),
+                'attack_categories': _safe_str(row.get('Категории атак')),
+                'sample_ips': _safe_str(row.get('Примеры IP')),
+                'sample_urls': _safe_str(row.get('Примеры URL')),
+            })
+
+    if 'Готовые правила' in xl.sheet_names:
+        df = pd.read_excel(xl, sheet_name='Готовые правила')
+        for _, row in df.iterrows():
+            context['investigation']['rules'].append({
+                'type': _safe_str(row.get('Тип')),
+                'description': _safe_str(row.get('Описание')),
+                'rule': _safe_str(row.get('Правило')),
+            })
+
+    if 'Не блокировать' in xl.sheet_names:
+        df = pd.read_excel(xl, sheet_name='Не блокировать')
+        for _, row in df.iterrows():
+            context['investigation']['allowlist_notes'].append({
+                'item': _safe_str(row.get('Объект')),
+                'action': _safe_str(row.get('Действие')),
+                'note': _safe_str(row.get('Комментарий')),
+            })
+
+    if 'Матрица угроз' in xl.sheet_names:
+        df = pd.read_excel(xl, sheet_name='Матрица угроз')
+        for _, row in df.iterrows():
+            context['security']['mitre_matrix'].append({
+                'stage': _safe_str(row.get('Стадия')),
+                'mitre_tactic': _safe_str(row.get('MITRE tactic')),
+                'technique': _safe_str(row.get('Technique')),
+                'events': _safe_int(row.get('Событий')),
+                'evidence': _safe_str(row.get('Доказательства')),
+                'risk': _safe_str(row.get('Риск')),
+            })
+
+    if 'Возможные успехи' in xl.sheet_names:
+        df = pd.read_excel(xl, sheet_name='Возможные успехи')
+        for _, row in df.iterrows():
+            context['security']['successful_sensitive'].append({
+                'time': _safe_str(row.get('Время')),
+                'ip': _safe_str(row.get('IP')),
+                'status': _safe_int(row.get('Статус')),
+                'method': _safe_str(row.get('Метод')),
+                'url': _safe_str(row.get('URL')),
+                'category': _safe_str(row.get('Категория')),
+                'risk': _safe_str(row.get('Риск')),
+                'interpretation': _safe_str(row.get('Интерпретация')),
+                'user_agent': _safe_str(row.get('User-Agent')),
+                'note': _safe_str(row.get('Комментарий')),
+            })
+
+    if 'Payload summary' in xl.sheet_names:
+        df = pd.read_excel(xl, sheet_name='Payload summary')
+        for _, row in df.iterrows():
+            context['security']['payload_summary'].append({
+                'payload_type': _safe_str(row.get('Payload')),
+                'count': _safe_int(row.get('Количество')),
+            })
+
+    if 'Sensitive summary' in xl.sheet_names:
+        df = pd.read_excel(xl, sheet_name='Sensitive summary')
+        for _, row in df.iterrows():
+            context['security']['sensitive_summary'].append({
+                'category': _safe_str(row.get('Категория')),
+                'count': _safe_int(row.get('Количество')),
+            })
+
+    if 'Кампании' in xl.sheet_names:
+        df = pd.read_excel(xl, sheet_name='Кампании')
+        for _, row in df.iterrows():
+            context['security']['campaigns'].append({
+                'period_start': _safe_str(row.get('Начало часа')),
+                'request_count': _safe_int(row.get('Запросов')),
+                'unique_ips': _safe_int(row.get('Уникальных IP')),
+                'top_ips': _safe_str(row.get('Топ IP')),
+                'top_categories': _safe_str(row.get('Категории')),
+                'payloads': _safe_str(row.get('Payload')),
+                'sample_urls': _safe_str(row.get('Примеры URL')),
+            })
+
+    if 'Чеклист проверки' in xl.sheet_names:
+        df = pd.read_excel(xl, sheet_name='Чеклист проверки')
+        for _, row in df.iterrows():
+            context['security']['manual_checklist'].append({
+                'priority': _safe_str(row.get('Приоритет')),
+                'check': _safe_str(row.get('Проверка')),
+                'why': _safe_str(row.get('Зачем')),
+                'how': _safe_str(row.get('Как проверить')),
+            })
     
     return context
 
@@ -130,9 +406,10 @@ class ExcelReporter:
     def __init__(self, output_path):
         self.output_path = output_path
         
-    def generate(self, bounce_analysis, suspicious_patterns, load_analysis=None, summary_extra=None, investigation=None, google_analysis=None):
+    def generate(self, bounce_analysis, suspicious_patterns, load_analysis=None, summary_extra=None, investigation=None, google_analysis=None, yandex_analysis=None, search_analyses=None, page_analysis=None):
         """Генерирует Excel отчет"""
         print(f"\nГенерация отчета: {self.output_path}")
+        search_analyses = _normalize_search_analyses(search_analyses, google_analysis, yandex_analysis)
         
         with pd.ExcelWriter(self.output_path, engine='openpyxl') as writer:
             # Сводка
@@ -144,11 +421,6 @@ class ExcelReporter:
                     'Процент отказов (%)',
                     'Прямых сессий',
                     'Сессий с отказом',
-                    'Запросов с Google referer',
-                    'Доля Google referer (%)',
-                    'Google-сессий',
-                    'Отказов Google-трафика',
-                    'Bounce Rate Google-трафика (%)',
                 ],
                 'Значение': [
                     bounce_analysis['total_direct'],
@@ -157,13 +429,25 @@ class ExcelReporter:
                     f"{bounce_analysis['bounce_rate']:.2f}%",
                     bounce_analysis.get('direct_sessions', 0),
                     bounce_analysis.get('bounce_sessions', 0),
-                    google_analysis.get('total_google', 0) if google_analysis else 0,
-                    f"{google_analysis.get('google_share', 0):.2f}%" if google_analysis else "0.00%",
-                    google_analysis.get('sessions', 0) if google_analysis else 0,
-                    google_analysis.get('bounces', 0) if google_analysis else 0,
-                    f"{google_analysis.get('bounce_rate', 0):.2f}%" if google_analysis else "0.00%",
                 ]
             }
+
+            for engine_key, analysis in search_analyses.items():
+                engine_name = analysis.get('engine_name', engine_key.capitalize())
+                summary_data['Метрика'].extend([
+                    f'Запросов с {engine_name} referer',
+                    f'Доля {engine_name} referer (%)',
+                    f'{engine_name}-сессий',
+                    f'Отказов {engine_name}-трафика',
+                    f'Bounce Rate {engine_name}-трафика (%)',
+                ])
+                summary_data['Значение'].extend([
+                    _search_total(engine_key, analysis),
+                    f"{_search_share(engine_key, analysis):.2f}%",
+                    analysis.get('sessions', 0),
+                    analysis.get('bounces', 0),
+                    f"{analysis.get('bounce_rate', 0):.2f}%",
+                ])
             
             if summary_extra:
                 for k, v in summary_extra.items():
@@ -172,6 +456,69 @@ class ExcelReporter:
             
             pd.DataFrame(summary_data).to_excel(writer, sheet_name='Сводка', index=False)
 
+            if page_analysis:
+                rb = page_analysis.get('referer_breakdown', {})
+                page_summary = {
+                    'Метрика': [
+                        'Страница',
+                        'Режим фильтра',
+                        'Хитов',
+                        'Уникальных IP',
+                        'Хитов на IP',
+                        'Referer empty',
+                        'Referer empty (%)',
+                        'Referer Google',
+                        'Referer Google (%)',
+                        'Referer Yandex',
+                        'Referer Yandex (%)',
+                        'Referer other',
+                        'Referer other (%)',
+                        'Bot-like UA',
+                        'Bot-like UA (%)',
+                        'Пустой UA',
+                        'Пустой UA (%)',
+                    ],
+                    'Значение': [
+                        page_analysis.get('path', ''),
+                        page_analysis.get('path_mode', ''),
+                        page_analysis.get('total_hits', 0),
+                        page_analysis.get('unique_ips', 0),
+                        page_analysis.get('hits_per_ip', 0),
+                        rb.get('empty', 0),
+                        rb.get('empty_share', 0),
+                        rb.get('google', 0),
+                        rb.get('google_share', 0),
+                        rb.get('yandex', 0),
+                        rb.get('yandex_share', 0),
+                        rb.get('other', 0),
+                        rb.get('other_share', 0),
+                        page_analysis.get('bot_hits', 0),
+                        page_analysis.get('bot_share', 0),
+                        page_analysis.get('empty_ua_hits', 0),
+                        page_analysis.get('empty_ua_share', 0),
+                    ],
+                }
+                pd.DataFrame(page_summary).to_excel(writer, sheet_name='Страница сводка', index=False)
+                if page_analysis.get('top_ips'):
+                    pd.DataFrame([
+                        {'IP': ip, 'Запросов': count}
+                        for ip, count in page_analysis['top_ips']
+                    ]).to_excel(writer, sheet_name='Страница IP', index=False)
+                if page_analysis.get('top_referers'):
+                    pd.DataFrame([
+                        {'Referer': referer, 'Запросов': count}
+                        for referer, count in page_analysis['top_referers']
+                    ]).to_excel(writer, sheet_name='Страница referers', index=False)
+                if page_analysis.get('top_user_agents'):
+                    pd.DataFrame([
+                        {'User-Agent': ua, 'Запросов': count}
+                        for ua, count in page_analysis['top_user_agents']
+                    ]).to_excel(writer, sheet_name='Страница UA', index=False)
+                if page_analysis.get('status_codes'):
+                    pd.DataFrame([
+                        {'Статус': status, 'Запросов': count}
+                        for status, count in page_analysis['status_codes']
+                    ]).to_excel(writer, sheet_name='Страница статусы', index=False)
             if investigation:
                 pd.DataFrame([{
                     'Заключение': investigation.get('conclusion', ''),
@@ -370,42 +717,45 @@ class ExcelReporter:
                     })
                 pd.DataFrame(daily_data).to_excel(writer, sheet_name='Обзор по датам', index=False)
 
-            if google_analysis:
-                if google_analysis.get('daily_stats'):
-                    google_daily_data = []
-                    for row in google_analysis['daily_stats']:
-                        google_daily_data.append({
+            for engine_key, analysis in search_analyses.items():
+                engine_name = analysis.get('engine_name', engine_key.capitalize())
+                request_key = f'{engine_key}_requests'
+                share_key = f'{engine_key}_share'
+                if analysis.get('daily_stats'):
+                    daily_data = []
+                    for row in analysis['daily_stats']:
+                        daily_data.append({
                             'Дата': row['date'],
                             'Всего запросов': row['total_requests'],
-                            'Запросов с Google referer': row['google_requests'],
-                            'Доля Google referer (%)': f"{row['google_share']:.2f}%",
-                            'Отказов Google-трафика': row['bounces'],
-                            'Bounce Rate Google-трафика (%)': f"{row['bounce_rate']:.2f}%"
+                            f'Запросов с {engine_name} referer': row.get(request_key, row.get('search_requests', 0)),
+                            f'Доля {engine_name} referer (%)': f"{row.get(share_key, row.get('search_share', 0)):.2f}%",
+                            f'Отказов {engine_name}-трафика': row['bounces'],
+                            f'Bounce Rate {engine_name}-трафика (%)': f"{row['bounce_rate']:.2f}%"
                         })
-                    pd.DataFrame(google_daily_data).to_excel(writer, sheet_name='Google по датам', index=False)
+                    pd.DataFrame(daily_data).to_excel(writer, sheet_name=f'{engine_name} по датам', index=False)
 
-                if google_analysis.get('top_urls'):
+                if analysis.get('top_urls'):
                     pd.DataFrame([
                         {'URL': url, 'Количество запросов': count}
-                        for url, count in google_analysis['top_urls']
-                    ]).to_excel(writer, sheet_name='Google URL', index=False)
+                        for url, count in analysis['top_urls']
+                    ]).to_excel(writer, sheet_name=f'{engine_name} URL', index=False)
 
-                if google_analysis.get('top_referers'):
+                if analysis.get('top_referers'):
                     pd.DataFrame([
                         {'Referer': referer, 'Количество запросов': count}
-                        for referer, count in google_analysis['top_referers']
-                    ]).to_excel(writer, sheet_name='Google referers', index=False)
+                        for referer, count in analysis['top_referers']
+                    ]).to_excel(writer, sheet_name=f'{engine_name} referers', index=False)
 
-                if google_analysis.get('top_ips'):
+                if analysis.get('top_ips'):
                     pd.DataFrame([
                         {'IP': ip, 'Количество запросов': count}
-                        for ip, count in google_analysis['top_ips']
-                    ]).to_excel(writer, sheet_name='Google IP', index=False)
+                        for ip, count in analysis['top_ips']
+                    ]).to_excel(writer, sheet_name=f'{engine_name} IP', index=False)
 
-                if google_analysis.get('sample_entries'):
-                    google_samples = []
-                    for entry in google_analysis['sample_entries'][:1000]:
-                        google_samples.append({
+                if analysis.get('sample_entries'):
+                    samples = []
+                    for entry in analysis['sample_entries'][:1000]:
+                        samples.append({
                             'IP': entry['ip'],
                             'User-Agent': entry['user_agent'],
                             'URL': entry['url'],
@@ -413,7 +763,7 @@ class ExcelReporter:
                             'Referer': entry['referer'],
                             'Время': entry['timestamp'].strftime('%Y-%m-%d %H:%M:%S')
                         })
-                    pd.DataFrame(google_samples).to_excel(writer, sheet_name='Google детали', index=False)
+                    pd.DataFrame(samples).to_excel(writer, sheet_name=f'{engine_name} детали', index=False)
             
             # Подозрительные IP
             if suspicious_patterns.get('suspicious_ips'):
