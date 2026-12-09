@@ -1,6 +1,7 @@
 
 import gzip
 import hashlib
+import ipaddress
 import re
 import sys
 from collections import defaultdict, Counter
@@ -32,6 +33,22 @@ class DirectTrafficAnalyzer:
         'yahoo': 'Yahoo',
         'baidu': 'Baidu',
     }
+    BOT_LIKE_UA_MARKERS = (
+        'bot', 'crawler', 'spider', 'scraper', 'facebookexternalhit',
+        'meta-externalagent', 'curl/', 'wget/', 'python-requests', 'aiohttp',
+        'httpx', 'go-http-client', 'gitdump', 'headlesschrome', 'phantomjs',
+        'selenium', 'puppeteer', 'playwright', 'l9scan', 'leakix', 'yb/4.3.0',
+    )
+    STATIC_SUFFIXES = (
+        '.css', '.js', '.jpg', '.jpeg', '.png', '.gif', '.ico', '.svg',
+        '.webp', '.avif', '.woff', '.woff2', '.ttf', '.eot', '.otf',
+        '.mp4', '.webm', '.pdf', '.xml', '.txt', '.map',
+    )
+    TECHNICAL_PATH_MARKERS = (
+        '/wp-content/', '/wp-includes/', '/wp-json/', '/wp-cron', '/wp-admin/',
+        '/wp-login.php', '/xmlrpc.php', '/.well-known/', '/feed/',
+        '/sitemap', '/robots.txt', '/ads.txt', '/favicon',
+    )
 
     def __init__(self, log_path, domain='auto', start_date=None, end_date=None, use_geoip=True, log_files=None, verbose=False, max_entries=None, use_cache=True, cache_dir=None, path_filter=None, path_mode='prefix', geoip_db=None, geoip_cache=None):
         self.log_path = Path(log_path)
@@ -67,13 +84,28 @@ class DirectTrafficAnalyzer:
         self.ua_analyzer = UserAgentAnalyzer()
 
     @staticmethod
+    def _safe_url_path(url):
+        """Безопасно извлекает path из URL без падений на некорректных URL/IPv6."""
+        raw = str(url or '')
+        try:
+            return urlparse(raw).path or raw.split('?', 1)[0].split('#', 1)[0]
+        except (ValueError, Exception):
+            clean = raw.split('?', 1)[0].split('#', 1)[0]
+            if '://' in clean:
+                clean = '/' + clean.split('://', 1)[1].split('/', 1)[-1] if '/' in clean.split('://', 1)[1] else '/'
+            return clean
+
+    @staticmethod
     def _normalize_path_filter(path):
         """Нормализует --path: принимает путь или полный URL, возвращает path."""
         path = (path or '').strip()
         if not path:
             return None
         if path.startswith(('http://', 'https://')):
-            path = urlparse(path).path or '/'
+            try:
+                path = urlparse(path).path or '/'
+            except (ValueError, Exception):
+                path = '/'
         # Убираем query/fragment, если передали path?x=1
         path = path.split('?', 1)[0].split('#', 1)[0]
         if not path.startswith('/'):
@@ -82,11 +114,7 @@ class DirectTrafficAnalyzer:
 
     def _entry_path(self, entry):
         """Возвращает path из URL записи (без query)."""
-        raw = entry.get('url', '') or ''
-        try:
-            return urlparse(raw).path or raw.split('?', 1)[0]
-        except ValueError:
-            return raw.split('?', 1)[0]
+        return self._safe_url_path(entry.get('url', ''))
 
     def _entry_matches_path(self, entry):
         """Проверяет, подходит ли запись под фильтр --path."""
@@ -137,9 +165,11 @@ class DirectTrafficAnalyzer:
                 )
                 suffixes = ''.join(p.suffixes).lower()
                 return has_access and (
-                    p.suffix in {'', '.log', '.gz', '.txt'}
-                    or suffixes.endswith(('.log.gz', '.txt.gz'))
+                    p.suffix in {'', '.log', '.gz', '.txt', '.access_log'}
+                    or name_lower.endswith(('.access_log', '.access_log.gz', 'access.log', 'access_log'))
+                    or suffixes.endswith(('.log.gz', '.txt.gz', '.access_log.gz'))
                     or re.search(r'\.log\.\d+(\.gz)?$', name_lower) is not None
+                    or re.search(r'access[._-]?log', name_lower) is not None
                 )
             access_files = sorted([p for p in all_files if is_access_log(p)])
             skipped_logs = [p.name for p in all_files if ('log' in p.name.lower() or p.suffix == '.gz') and p not in access_files]
@@ -222,18 +252,69 @@ class DirectTrafficAnalyzer:
             return gzip.open(log_file, 'rt', encoding='utf-8', errors='ignore')
         return open(log_file, 'r', encoding='utf-8', errors='ignore')
 
+    @staticmethod
+    def _is_valid_client_ip(ip):
+        """Проверяет, что в логе есть синтаксически корректный IP клиента."""
+        try:
+            ipaddress.ip_address(str(ip or '').strip())
+            return True
+        except ValueError:
+            return False
+
+    def _is_bot_like_user_agent(self, user_agent):
+        """Отсекает явных роботов, сканеры и технические HTTP-клиенты."""
+        ua = str(user_agent or '').strip()
+        if not ua or ua == '-':
+            return True
+        ua_lower = ua.lower()
+        if any(marker in ua_lower for marker in self.BOT_LIKE_UA_MARKERS):
+            return True
+        return bool(self.ua_analyzer.parse_user_agent(ua).get('is_bot'))
+
+    def _build_sessions(self, entries, timeout_minutes=30):
+        """Строит сессии только для записей с валидным IP; отдельно возвращает записи без IP."""
+        grouped = defaultdict(list)
+        unattributed = []
+        for entry in entries:
+            if not self._is_valid_client_ip(entry.get('ip')):
+                unattributed.append(entry)
+                continue
+            grouped[(entry.get('ip'), entry.get('user_agent', ''))].append(entry)
+
+        timeout = timedelta(minutes=timeout_minutes)
+        sessions = {}
+        for base_key, grouped_entries in grouped.items():
+            current = []
+            session_index = 0
+            previous_ts = None
+            for entry in sorted(grouped_entries, key=lambda item: item['timestamp']):
+                if previous_ts is not None and entry['timestamp'] - previous_ts > timeout:
+                    if current:
+                        sessions[f"{base_key[0]}|{base_key[1]}|{session_index}"] = current
+                    session_index += 1
+                    current = []
+                current.append(entry)
+                previous_ts = entry['timestamp']
+            if current:
+                sessions[f"{base_key[0]}|{base_key[1]}|{session_index}"] = current
+        return sessions, unattributed
+
     def _is_direct_entry(self, entry):
-        """Проверяет прямой заход: пустой referer плюс фильтр ботов/статики."""
+        """Проверяет пользовательский direct-хит, исключая техтрафик и явных роботов."""
         referer = entry.get('referer', '')
         if referer not in ('', '-'):
             return False
 
-        user_agent = entry.get('user_agent', '').lower()
-        if any(bot in user_agent for bot in ['bot', 'crawler', 'spider', 'googlebot', 'yandex', 'bing']):
+        if str(entry.get('method', 'GET')).upper() != 'GET':
             return False
 
-        url = entry.get('url', '').lower()
-        if any(resource in url for resource in ['/wp-content/', '/wp-includes/', '/wp-json/', '/wp-cron', '/wp-admin/', '.css', '.js', '.jpg', '.png', '.gif', '.ico', '.svg']):
+        if self._is_bot_like_user_agent(entry.get('user_agent', '')):
+            return False
+
+        path = self._entry_path(entry).lower()
+        if any(marker in path for marker in self.TECHNICAL_PATH_MARKERS):
+            return False
+        if path.endswith(self.STATIC_SUFFIXES):
             return False
         return True
 
@@ -243,7 +324,7 @@ class DirectTrafficAnalyzer:
             return ''
         try:
             parsed = urlparse(referer)
-        except ValueError:
+        except (ValueError, Exception):
             return ''
         return (parsed.hostname or '').lower().strip('.')
 
@@ -375,7 +456,9 @@ class DirectTrafficAnalyzer:
                 print(f"Кэш найден: уже обработано файлов: {len(completed_files)}. Пропуск этих файлов.")
         
         parsed_count = 0
-        skipped_count = 0
+        unrecognized_count = 0
+        date_filtered_count = 0
+        path_filtered_count = 0
         batch = []
         
         for file_index, log_file in enumerate(self.log_files, 1):
@@ -402,13 +485,13 @@ class DirectTrafficAnalyzer:
                         entry = LogParser.parse_line(line)
                         if entry:
                             if self.start_date and entry['timestamp'] < self.start_date:
-                                skipped_count += 1
+                                date_filtered_count += 1
                                 continue
                             if self.end_date and entry['timestamp'] > self.end_date:
-                                skipped_count += 1
+                                date_filtered_count += 1
                                 continue
                             if not self._entry_matches_path(entry):
-                                skipped_count += 1
+                                path_filtered_count += 1
                                 continue
                             if use_cache:
                                 batch.append(entry)
@@ -426,7 +509,7 @@ class DirectTrafficAnalyzer:
                                 self.entries.append(entry)
                                 parsed_count += 1
                         else:
-                            skipped_count += 1
+                            unrecognized_count += 1
                         
                         if line_num % 10000 == 0:
                             print(f"  Обработано строк: {line_num:,} | Всего распознано записей: {parsed_count:,}")
@@ -450,14 +533,18 @@ class DirectTrafficAnalyzer:
         if use_cache:
             self._load_entries_from_cache()
         print(f"\nВсего записей для анализа: {len(self.entries):,}")
-        if skipped_count > 0:
-            print(f"Пропущено нераспознанных строк: {skipped_count:,}")
+        if date_filtered_count > 0:
+            print(f"Исключено фильтром по датам: {date_filtered_count:,}")
+        if path_filtered_count > 0:
+            print(f"Исключено фильтром по пути: {path_filtered_count:,}")
+        if unrecognized_count > 0:
+            print(f"Нераспознанных строк: {unrecognized_count:,}")
         
     def identify_direct_traffic(self):
-        """Определяет прямые заходы (direct traffic)"""
+        """Определяет direct-хиты; число сессий рассчитывается отдельно."""
         print("\nОпределение прямого трафика...")
         self.direct_traffic_count = sum(1 for entry in self.entries if self._is_direct_entry(entry))
-        print(f"Прямых заходов: {self.direct_traffic_count}")
+        print(f"Direct-хитов после фильтрации: {self.direct_traffic_count}")
 
     def analyze_search_engine_traffic(self, engine_name):
         """Анализирует трафик, у которого referer указывает на поисковую систему."""
@@ -477,12 +564,17 @@ class DirectTrafficAnalyzer:
 
         request_key = f'{engine_key}_requests'
         share_key = f'{engine_key}_share'
-        daily_stats = defaultdict(lambda: {'total_requests': 0, request_key: 0, 'bounces': 0})
+        daily_stats = defaultdict(lambda: {
+            'total_requests': 0,
+            request_key: 0,
+            'search_sessions': 0,
+            'invalid_ip_hits': 0,
+            'bounces': 0,
+        })
         for entry in self.entries:
             day = entry['timestamp'].date().isoformat()
             daily_stats[day]['total_requests'] += 1
 
-        sessions = defaultdict(lambda: {'entries': []})
         referer_counter = Counter()
         url_counter = Counter()
         ip_counter = Counter()
@@ -492,8 +584,6 @@ class DirectTrafficAnalyzer:
         for entry in search_entries:
             day = entry['timestamp'].date().isoformat()
             daily_stats[day][request_key] += 1
-            key = f"{entry['ip']}|{entry['user_agent']}"
-            sessions[key]['entries'].append(entry)
             referer_counter[entry.get('referer', '-')] += 1
             url_counter[entry.get('url', '-')] += 1
             ip_counter[entry.get('ip', '-')] += 1
@@ -501,40 +591,27 @@ class DirectTrafficAnalyzer:
             if len(samples) < 1000:
                 samples.append(entry)
 
-        session_timeout = timedelta(minutes=30)
-        session_entries = {}
-        for base_key, data in sessions.items():
-            current_session = []
-            session_index = 0
-            previous_ts = None
-            for entry in sorted(data['entries'], key=lambda e: e['timestamp']):
-                if previous_ts is not None and entry['timestamp'] - previous_ts > session_timeout:
-                    if current_session:
-                        session_entries[f"{base_key}|{session_index}"] = current_session
-                    session_index += 1
-                    current_session = []
-                current_session.append(entry)
-                previous_ts = entry['timestamp']
-            if current_session:
-                session_entries[f"{base_key}|{session_index}"] = current_session
+        session_entries, unattributed_entries = self._build_sessions(search_entries)
+        for entry in unattributed_entries:
+            daily_stats[entry['timestamp'].date().isoformat()]['invalid_ip_hits'] += 1
+        for entries in session_entries.values():
+            session_day = min(entries, key=lambda item: item['timestamp'])['timestamp'].date().isoformat()
+            daily_stats[session_day]['search_sessions'] += 1
 
         bounce_sessions = {
             k for k, entries in session_entries.items()
             if sum(1 for entry in entries if entry['status'] == 200) <= 1
         }
-        bounce_count = 0
         for key in bounce_sessions:
             entries = session_entries[key]
-            bounce_count += len(entries)
-            for entry in entries:
-                day = entry['timestamp'].date().isoformat()
-                daily_stats[day]['bounces'] += 1
+            session_day = min(entries, key=lambda item: item['timestamp'])['timestamp'].date().isoformat()
+            daily_stats[session_day]['bounces'] += 1
 
         daily_rows = []
         for day in sorted(daily_stats.keys()):
             d = daily_stats[day]
             engine_share = (d[request_key] / d['total_requests'] * 100) if d['total_requests'] else 0
-            bounce_rate = (d['bounces'] / d[request_key] * 100) if d[request_key] else 0
+            bounce_rate = (d['bounces'] / d['search_sessions'] * 100) if d['search_sessions'] else 0
             row = {
                 'date': day,
                 'total_requests': d['total_requests'],
@@ -542,18 +619,33 @@ class DirectTrafficAnalyzer:
                 share_key: engine_share,
                 'search_requests': d[request_key],
                 'search_share': engine_share,
+                'search_sessions': d['search_sessions'],
+                'invalid_ip_hits': d['invalid_ip_hits'],
                 'bounces': d['bounces'],
                 'bounce_rate': bounce_rate,
+                'bounce_rate_available': (
+                    d['search_sessions'] > 0
+                    and d['invalid_ip_hits'] <= max(1, round(d[request_key] * 0.05))
+                ),
             }
             daily_rows.append(row)
 
         total_entries = len(self.entries)
         engine_share = (traffic_count / total_entries * 100) if total_entries else 0
-        bounce_rate = (bounce_count / traffic_count * 100) if traffic_count else 0
+        bounce_count = len(bounce_sessions)
+        bounce_rate = (bounce_count / len(session_entries) * 100) if session_entries else 0
+        valid_ip_share = (
+            (traffic_count - len(unattributed_entries)) / traffic_count * 100
+            if traffic_count else 100.0
+        )
+        bounce_rate_available = valid_ip_share >= 95.0 and bool(session_entries)
 
         print(f"Запросов с {display_name} referer: {traffic_count} ({engine_share:.2f}% от всех записей)")
-        print(f"{display_name}-сессий: {len(session_entries)}")
-        print(f"Отказов {display_name}-трафика: {bounce_count} ({bounce_rate:.2f}%)")
+        if bounce_rate_available:
+            print(f"{display_name}-сессий: {len(session_entries)}")
+            print(f"Отказов {display_name}-трафика: {bounce_count} ({bounce_rate:.2f}%)")
+        else:
+            print(f"{display_name}-сессии и Bounce Rate: не рассчитаны (покрытие IP {valid_ip_share:.2f}%)")
 
         result = {
             'engine': engine_key,
@@ -564,6 +656,8 @@ class DirectTrafficAnalyzer:
             'bounce_sessions': len(bounce_sessions),
             'bounces': bounce_count,
             'bounce_rate': bounce_rate,
+            'valid_ip_share': valid_ip_share,
+            'bounce_rate_available': bounce_rate_available,
             'top_referers': referer_counter.most_common(50),
             'top_urls': url_counter.most_common(50),
             'top_ips': ip_counter.most_common(50),
@@ -598,50 +692,47 @@ class DirectTrafficAnalyzer:
         return analyses
         
     def analyze_bounce_rate(self):
-        """Анализирует отказы (bounce rate)"""
+        """Считает direct-сессии и отказы на уровне сессий, а не HTTP-запросов."""
         print("\nАнализ отказов...")
-        sessions = defaultdict(lambda: {'entries': []})
-        daily_stats = defaultdict(lambda: {'total_requests': 0, 'direct': 0, 'bounces': 0})
+        daily_stats = defaultdict(lambda: {
+            'total_requests': 0,
+            'direct_hits': 0,
+            'direct_sessions': 0,
+            'invalid_ip_hits': 0,
+            'bounce_sessions': 0,
+        })
+        direct_entries = []
         for entry in self.entries:
             day = entry['timestamp'].date().isoformat()
             daily_stats[day]['total_requests'] += 1
             if not self._is_direct_entry(entry):
                 continue
-            key = f"{entry['ip']}|{entry['user_agent']}"
-            sessions[key]['entries'].append(entry)
-            daily_stats[day]['direct'] += 1
+            direct_entries.append(entry)
+            daily_stats[day]['direct_hits'] += 1
 
-        session_timeout = timedelta(minutes=30)
-        session_entries = {}
-        for base_key, data in sessions.items():
-            current_session = []
-            session_index = 0
-            previous_ts = None
-            for entry in sorted(data['entries'], key=lambda e: e['timestamp']):
-                if previous_ts is not None and entry['timestamp'] - previous_ts > session_timeout:
-                    if current_session:
-                        session_entries[f"{base_key}|{session_index}"] = current_session
-                    session_index += 1
-                    current_session = []
-                current_session.append(entry)
-                previous_ts = entry['timestamp']
-            if current_session:
-                session_entries[f"{base_key}|{session_index}"] = current_session
+        session_entries, unattributed_entries = self._build_sessions(direct_entries)
+        for entry in unattributed_entries:
+            day = entry['timestamp'].date().isoformat()
+            daily_stats[day]['invalid_ip_hits'] += 1
+
+        for entries in session_entries.values():
+            session_day = min(entries, key=lambda item: item['timestamp'])['timestamp'].date().isoformat()
+            daily_stats[session_day]['direct_sessions'] += 1
 
         bounce_session_keys = {
             k for k, entries in session_entries.items()
-            if sum(1 for entry in entries if entry['status'] == 200) <= 1
+            if sum(1 for entry in entries if 200 <= entry['status'] < 400) <= 1
         }
         self.bounce_session_keys = bounce_session_keys
 
-        bounce_count = 0
         bounce_samples = []
+        bounce_session_by_entry = {}
         for key in bounce_session_keys:
             entries = session_entries[key]
-            bounce_count += len(entries)
+            session_day = min(entries, key=lambda item: item['timestamp'])['timestamp'].date().isoformat()
+            daily_stats[session_day]['bounce_sessions'] += 1
             for entry in entries:
-                day = entry['timestamp'].date().isoformat()
-                daily_stats[day]['bounces'] += 1
+                bounce_session_by_entry[self._entry_identity(entry)] = key
                 if len(bounce_samples) < 1000:
                     bounce_samples.append(entry)
 
@@ -651,27 +742,56 @@ class DirectTrafficAnalyzer:
             for entry in session_entries[key]
         }
 
-        total_direct = self.direct_traffic_count
+        total_direct_hits = len(direct_entries)
+        valid_ip_hits = total_direct_hits - len(unattributed_entries)
+        valid_ip_share = (valid_ip_hits / total_direct_hits * 100) if total_direct_hits else 100.0
+        total_direct = len(session_entries)
+        bounce_count = len(bounce_session_keys)
         non_bounces = max(0, total_direct - bounce_count)
         bounce_rate = (bounce_count / total_direct * 100) if total_direct else 0
+        session_metrics_reliable = valid_ip_share >= 95.0
+        bounce_rate_available = session_metrics_reliable and total_direct > 0
 
         daily_rows = []
         for day in sorted(daily_stats.keys()):
             d = daily_stats[day]
-            day_bounce_rate = (d['bounces'] / d['direct'] * 100) if d['direct'] else 0
+            day_bounce_rate = (
+                d['bounce_sessions'] / d['direct_sessions'] * 100
+                if d['direct_sessions'] else 0
+            )
             daily_rows.append({
                 'date': day,
                 'total_requests': d['total_requests'],
-                'direct': d['direct'],
-                'bounces': d['bounces'],
-                'bounce_rate': day_bounce_rate
+                'direct': d['direct_sessions'],
+                'direct_hits': d['direct_hits'],
+                'invalid_ip_hits': d['invalid_ip_hits'],
+                'bounces': d['bounce_sessions'],
+                'bounce_sessions': d['bounce_sessions'],
+                'bounce_rate': day_bounce_rate,
+                'bounce_rate_available': (
+                    d['direct_sessions'] > 0
+                    and d['invalid_ip_hits'] <= max(1, round(d['direct_hits'] * 0.05))
+                ),
             })
 
-        print(f"Отказов: {bounce_count} ({bounce_rate:.2f}%)")
-        print(f"Не отказов: {non_bounces} ({100 - bounce_rate:.2f}%)")
+        print(f"Direct-сессий: {total_direct:,}; direct-хитов: {total_direct_hits:,}")
+        if bounce_rate_available:
+            print(f"Сессий с отказом: {bounce_count:,} ({bounce_rate:.2f}%)")
+        else:
+            print("Сессии с отказом и Bounce Rate: не рассчитаны (недостаточно валидных IP)")
+        print(f"Покрытие валидными IP: {valid_ip_share:.2f}%")
+        if not session_metrics_reliable:
+            print("Предупреждение: сессионные метрики ненадёжны из-за отсутствующих/некорректных IP.")
 
         return {
             'total_direct': total_direct,
+            'total_direct_hits': total_direct_hits,
+            'valid_ip_hits': valid_ip_hits,
+            'invalid_ip_hits': len(unattributed_entries),
+            'valid_ip_share': valid_ip_share,
+            'session_metrics_reliable': session_metrics_reliable,
+            'bounce_rate_available': bounce_rate_available,
+            'session_metrics_status': 'reliable' if bounce_rate_available else 'unavailable',
             'bounces': bounce_count,
             'non_bounces': non_bounces,
             'bounce_rate': bounce_rate,
@@ -679,6 +799,7 @@ class DirectTrafficAnalyzer:
             'daily_stats': daily_rows,
             'bounce_session_keys': bounce_session_keys,
             'bounce_entry_keys': bounce_entry_keys,
+            'bounce_session_by_entry': bounce_session_by_entry,
             'direct_sessions': len(session_entries),
             'bounce_sessions': len(bounce_session_keys),
         }
@@ -694,9 +815,9 @@ class DirectTrafficAnalyzer:
         )
     
     def find_suspicious_patterns(self, bounce_analysis):
-        """Выявляет подозрительные паттерны"""
+        """Выявляет атаки независимо от наличия IP и расчёта bounce-сессий."""
         print("\nПоиск подозрительных паттернов...")
-        bounce_entry_keys = bounce_analysis.get('bounce_entry_keys', set())
+        bounce_session_keys = bounce_analysis.get('bounce_session_keys', set())
         
         initial_success = 0
         initial_errors = 0
@@ -711,11 +832,17 @@ class DirectTrafficAnalyzer:
             'high_frequency_ips': [],
             'error_patterns': [],
             'country_stats': defaultdict(lambda: {'count': 0, 'ips': set()}),
-            'datacenter_ips': []
+            'datacenter_ips': [],
+            'suspicious_request_count': 0,
+            'suspicious_requests_with_valid_ip': 0,
+            'suspicious_requests_without_valid_ip': 0,
+            'ip_attribution_available': False,
+            'top_suspicious_paths': [],
+            'top_suspicious_user_agents': [],
+            'suspicious_status_codes': [],
+            'suspicious_methods': [],
+            'daily_suspicious': [],
         }
-
-        if not bounce_entry_keys:
-            return suspicious
 
         ip_counter = Counter()
         ip_unique_urls = defaultdict(set)
@@ -731,43 +858,51 @@ class DirectTrafficAnalyzer:
         ip_timestamps = defaultdict(list)
         error_counter = Counter()
         attack_category_counter = Counter()
+        path_counter = Counter()
+        status_counter = Counter()
+        method_counter = Counter()
+        daily_counter = Counter()
+        missing_ip_attack_count = 0
 
         for entry in self.entries:
-            if not self._is_direct_entry(entry):
+            if not self._is_suspicious_entry(entry):
                 continue
-            key = self._entry_identity(entry)
-            if key not in bounce_entry_keys:
-                continue
-
-            ip = entry['ip']
-            ua = entry['user_agent']
-            url = entry['url']
+            ip = entry.get('ip', '-')
+            ua = entry.get('user_agent', '-')
+            url = entry.get('url', '')
             ts = entry['timestamp']
-            status = entry['status']
-
-            ip_counter[ip] += 1
-            ip_unique_urls[ip].add(url)
-            ip_unique_uas[ip].add(ua)
-            if len(ip_sample_urls[ip]) < 200:
-                ip_sample_urls[ip].append(url)
+            status = int(entry.get('status', 0) or 0)
+            method = str(entry.get('method', '-')).upper()
             attack_category = self._classify_attack_category(url)
-            ip_attack_categories[ip][attack_category] += 1
+
+            if self._is_valid_client_ip(ip):
+                ip_counter[ip] += 1
+                ip_unique_urls[ip].add(url)
+                ip_unique_uas[ip].add(ua)
+                if len(ip_sample_urls[ip]) < 200:
+                    ip_sample_urls[ip].append(url)
+                ip_attack_categories[ip][attack_category] += 1
+                if ip not in ip_first_seen or ts < ip_first_seen[ip]:
+                    ip_first_seen[ip] = ts
+                if ip not in ip_last_seen or ts > ip_last_seen[ip]:
+                    ip_last_seen[ip] = ts
+                if len(ip_timestamps[ip]) < 5000:
+                    ip_timestamps[ip].append(ts)
+                if status >= 400:
+                    error_counter[(ip, status)] += 1
+                ua_unique_ips[ua].add(ip)
+            else:
+                missing_ip_attack_count += 1
+
             ua_attack_categories[ua][attack_category] += 1
             attack_category_counter[attack_category] += 1
-            if ip not in ip_first_seen or ts < ip_first_seen[ip]:
-                ip_first_seen[ip] = ts
-            if ip not in ip_last_seen or ts > ip_last_seen[ip]:
-                ip_last_seen[ip] = ts
-
             ua_counter[ua] += 1
-            ua_unique_ips[ua].add(ip)
             if len(ua_sample_urls[ua]) < 50:
                 ua_sample_urls[ua].add(url)
-
-            if len(ip_timestamps[ip]) < 5000:
-                ip_timestamps[ip].append(ts)
-            if status >= 400:
-                error_counter[(ip, status)] += 1
+            path_counter[self._entry_path(entry) or '/'] += 1
+            status_counter[status] += 1
+            method_counter[method] += 1
+            daily_counter[ts.date().isoformat()] += 1
         
         for ip, count in ip_counter.most_common(50):
             unique_urls = len(ip_unique_urls[ip])
@@ -778,7 +913,7 @@ class DirectTrafficAnalyzer:
             
             if count > 10:
                 suspicious_score += 1
-                reasons.append(f"Много отказов ({count})")
+                reasons.append(f"Много подозрительных запросов ({count})")
             
             if unique_urls > 20:
                 suspicious_score += 1
@@ -811,6 +946,11 @@ class DirectTrafficAnalyzer:
                 suspicious['suspicious_ips'].append({
                     'ip': ip,
                     'bounce_count': count,
+                    'request_count': count,
+                    'bounce_sessions': sum(
+                        1 for key in bounce_session_keys
+                        if str(key).startswith(f"{ip}|")
+                    ),
                     'unique_urls': unique_urls,
                     'unique_user_agents': unique_user_agents,
                     'user_agents': list(ip_unique_uas[ip])[:10],
@@ -838,6 +978,7 @@ class DirectTrafficAnalyzer:
                     suspicious['suspicious_user_agents'].append({
                         'user_agent': ua[:200],
                         'bounce_count': count,
+                        'request_count': count,
                         'unique_ips': unique_ips,
                         'sample_ips': list(ua_unique_ips[ua])[:10],
                         'sample_urls': list(ua_sample_urls[ua])[:10],
@@ -880,6 +1021,23 @@ class DirectTrafficAnalyzer:
             {'category': category, 'count': count}
             for category, count in attack_category_counter.most_common()
         ]
+        suspicious['suspicious_request_count'] = sum(attack_category_counter.values())
+        suspicious['suspicious_requests_with_valid_ip'] = sum(ip_counter.values())
+        suspicious['suspicious_requests_without_valid_ip'] = missing_ip_attack_count
+        suspicious['ip_attribution_available'] = sum(ip_counter.values()) > 0
+        suspicious['top_suspicious_paths'] = path_counter.most_common(50)
+        suspicious['top_suspicious_user_agents'] = ua_counter.most_common(30)
+        suspicious['suspicious_status_codes'] = status_counter.most_common()
+        suspicious['suspicious_methods'] = method_counter.most_common()
+        suspicious['daily_suspicious'] = [
+            {'date': day, 'count': count}
+            for day, count in sorted(daily_counter.items())
+        ]
+        print(
+            f"Подозрительных запросов: {suspicious['suspicious_request_count']:,}; "
+            f"с валидным IP: {suspicious['suspicious_requests_with_valid_ip']:,}; "
+            f"без валидного IP: {missing_ip_attack_count:,}"
+        )
         
         if self.use_geoip and self.geo_analyzer:
             success_count = self.geo_analyzer.success_count - initial_success
@@ -891,9 +1049,42 @@ class DirectTrafficAnalyzer:
         
         return suspicious
 
+    def _is_suspicious_entry(self, entry):
+        """Консервативно отмечает запросы с явными признаками сканирования/атаки."""
+        url = str(entry.get('url', '') or '')
+        path = self._safe_url_path(url).lower()
+        method = str(entry.get('method', 'GET')).upper()
+        status = int(entry.get('status', 0) or 0)
+        category = self._classify_attack_category(url)
+        user_agent = str(entry.get('user_agent', '') or '')
+
+        # Штатный WordPress cron часто делает POST сам к себе и не является атакой.
+        if path.rstrip('/') == '/wp-cron.php' and user_agent.lower().startswith('wordpress/'):
+            return False
+
+        if self._detect_payload_patterns(url):
+            return True
+        if category in {
+            'env/config scan', 'credential scan', 'php shell scan',
+            'db admin scan', 'bitrix probe', 'spring/actuator scan',
+            'docker/k8s/api scan', 'backup/archive probe',
+            'tech file scan', 'encoded/probing URL',
+        }:
+            return True
+        if category == 'wordpress scan':
+            strong_wp = ('xmlrpc.php', 'wp-login', 'wp-admin', 'wp-config')
+            if any(token in path for token in strong_wp):
+                return True
+            return method not in {'GET', 'HEAD'} or status >= 400
+        if category == 'admin/login scan':
+            return method not in {'GET', 'HEAD'} or status >= 400 or path.startswith('//')
+        if category == 'generic php probe':
+            return method not in {'GET', 'HEAD'} or status >= 400 or path.startswith('//')
+        return False
+
     def _classify_attack_category(self, url):
         """Классифицирует URL по типовым признакам нежелательной активности."""
-        path = urlparse(url).path.lower()
+        path = self._safe_url_path(url).lower()
         raw = url.lower()
         checks = [
             ('env/config scan', ['.env', 'config.php', 'configuration.php', 'database.yml', 'settings.php', '.pypirc']),
@@ -926,7 +1117,8 @@ class DirectTrafficAnalyzer:
             reverse=True
         )
         datacenter_ips = {x.get('ip') for x in suspicious_patterns.get('datacenter_ips', [])}
-        datacenter_count = len(datacenter_ips) if self.use_geoip else None
+        geoip_successes = getattr(self.geo_analyzer, 'success_count', 0) if self.geo_analyzer else 0
+        datacenter_count = len(datacenter_ips) if self.use_geoip and geoip_successes > 0 else None
 
         recommendations = []
         block_ips = []
@@ -952,11 +1144,12 @@ class DirectTrafficAnalyzer:
             elif action == 'monitor':
                 monitor_ips.append(item['ip'])
 
-        suspicious_bounces = sum(x.get('bounce_count', 0) for x in suspicious_ips)
-        suspicious_bounces = min(suspicious_bounces, total_bounces)
-        cleaned_bounces = max(0, total_bounces - suspicious_bounces)
-        cleaned_bounce_rate = (cleaned_bounces / total_direct * 100) if total_direct else 0
-        contribution_pct = (suspicious_bounces / total_bounces * 100) if total_bounces else 0
+        bounce_available = bounce_analysis.get('bounce_rate_available', False)
+        suspicious_bounces = sum(x.get('bounce_sessions', 0) for x in suspicious_ips)
+        suspicious_bounces = min(suspicious_bounces, total_bounces) if bounce_available else 0
+        cleaned_bounces = max(0, total_bounces - suspicious_bounces) if bounce_available else 0
+        cleaned_bounce_rate = (cleaned_bounces / total_direct * 100) if bounce_available and total_direct else 0
+        contribution_pct = (suspicious_bounces / total_bounces * 100) if bounce_available and total_bounces else 0
 
         ua_recommendations = self._build_ua_recommendations(suspicious_patterns.get('suspicious_user_agents', []))
         attack_categories = suspicious_patterns.get('attack_categories', [])
@@ -974,12 +1167,15 @@ class DirectTrafficAnalyzer:
             datacenter_count=datacenter_count,
             attack_categories=attack_categories,
             load_analysis=load_analysis,
+            suspicious_request_count=suspicious_patterns.get('suspicious_request_count', 0),
+            bounce_available=bounce_available,
         )
 
         return {
             'conclusion': conclusion,
             'period_comparison': period_comparison,
             'bounce_contribution': {
+                'available': bounce_available,
                 'total_direct': total_direct,
                 'total_bounces': total_bounces,
                 'raw_bounce_rate': bounce_analysis.get('bounce_rate', 0),
@@ -1246,13 +1442,17 @@ class DirectTrafficAnalyzer:
         paths = set()
         for item in suspicious_patterns.get('suspicious_ips', []):
             for url in item.get('sample_urls', [])[:10]:
-                path = urlparse(url).path
+                path = self._safe_url_path(url)
                 if path:
                     paths.add(path)
         for row in payload_findings[:100]:
-            paths.add(urlparse(row['url']).path)
+            path = self._safe_url_path(row.get('url', ''))
+            if path:
+                paths.add(path)
         for row in successful_sensitive[:100]:
-            paths.add(urlparse(row['url']).path)
+            path = self._safe_url_path(row.get('url', ''))
+            if path:
+                paths.add(path)
         return {
             'block_ips': block_ips,
             'monitor_ips': monitor_ips,
@@ -1375,16 +1575,20 @@ class DirectTrafficAnalyzer:
             ])
         for name, items in periods:
             direct = sum(x.get('direct', 0) for x in items)
+            direct_hits = sum(x.get('direct_hits', x.get('direct', 0)) for x in items)
             bounces = sum(x.get('bounces', 0) for x in items)
             total = sum(x.get('total_requests', 0) for x in items)
+            bounce_available = bool(items) and all(x.get('bounce_rate_available', False) for x in items)
             rows.append({
                 'period': name,
                 'start': items[0]['date'],
                 'end': items[-1]['date'],
                 'total_requests': total,
                 'direct': direct,
+                'direct_hits': direct_hits,
                 'bounces': bounces,
-                'bounce_rate': (bounces / direct * 100) if direct else 0,
+                'bounce_rate': (bounces / direct * 100) if bounce_available and direct else 0,
+                'bounce_rate_available': bounce_available,
             })
         return rows
 
@@ -1456,7 +1660,11 @@ class DirectTrafficAnalyzer:
             })
         return notes
 
-    def _build_conclusion(self, total_direct, total_bounces, suspicious_bounces, contribution_pct, block_count, datacenter_count, attack_categories, load_analysis):
+    def _build_conclusion(
+        self, total_direct, total_bounces, suspicious_bounces, contribution_pct,
+        block_count, datacenter_count, attack_categories, load_analysis,
+        suspicious_request_count=0, bounce_available=True,
+    ):
         top_categories = ', '.join(
             f"{x['category']} ({x['count']})" for x in attack_categories[:3]
         ) or 'нет выраженных категорий'
@@ -1466,14 +1674,22 @@ class DirectTrafficAnalyzer:
             if datacenter_count is not None
             else "GeoIP отключён, принадлежность к датацентрам не оценивалась"
         )
+        if bounce_available:
+            bounce_text = (
+                f"Сессионный анализ выявил {suspicious_bounces:,} подозрительных отказов "
+                f"из {total_bounces:,} ({contribution_pct:.1f}%)."
+            )
+        else:
+            bounce_text = (
+                "Bounce Rate по access-логу не рассчитан: клиентские IP отсутствуют или покрытие ниже 95%. "
+                "Нулевое значение не трактуется как отсутствие отказов."
+            )
         return (
-            "Рост отказов по direct-трафику следует проверять как смесь реальных прямых визитов и нежелательной активности. "
-            f"В текущем срезе найдено {suspicious_bounces:,} подозрительных отказов из {total_bounces:,} "
-            f"({contribution_pct:.1f}% отказов direct). "
-            f"К блокировке рекомендовано {block_count} IP, {dc_text}, "
+            f"Обнаружено {suspicious_request_count:,} запросов с явными признаками сканирования или атаки. "
+            f"{bounce_text} К блокировке рекомендовано {block_count} IP, {dc_text}, "
             f"аномальных периодов нагрузки: {anomaly_count}. "
             f"Основные признаки: {top_categories}. "
-            "Рекомендуется применять точечные блокировки IP, закрыть технические пути, включить rate limiting и проверять спорные UA/IP через allowlist."
+            "Рекомендуется закрыть технические пути, включить rate limiting и проверять спорные UA/IP через allowlist."
         )
     
     def _has_scanning_pattern(self, urls):
@@ -1485,7 +1701,7 @@ class DirectTrafficAnalyzer:
         if any(pattern in ' '.join(urls).lower() for pattern in wp_patterns):
             return True
         
-        paths = [urlparse(url).path for url in urls]
+        paths = [self._safe_url_path(url) for url in urls]
         unique_paths = len(set(paths))
         if unique_paths > len(urls) * 0.8:
             return True
@@ -1845,11 +2061,18 @@ class DirectTrafficAnalyzer:
         print("\nОТКАЗЫ (BOUNCE RATE)")
         if self.path_filter:
             print("(на одной странице метрика обычно завышена)")
-        print(f"Всего прямых заходов: {bounce_analysis['total_direct']}")
-        print(f"Отказов: {bounce_analysis['bounces']}")
-        print(f"Bounce Rate: {bounce_analysis['bounce_rate']:.2f}%")
-        print(f"Прямых сессий: {bounce_analysis.get('direct_sessions', 0)}")
-        print(f"Сессий с отказом: {bounce_analysis.get('bounce_sessions', 0)}")
+        print(f"Direct-хитов: {bounce_analysis.get('total_direct_hits', bounce_analysis['total_direct'])}")
+        if bounce_analysis.get('bounce_rate_available', False):
+            print(f"Прямых сессий: {bounce_analysis.get('direct_sessions', 0)}")
+            print(f"Сессий с отказом: {bounce_analysis.get('bounce_sessions', 0)}")
+            print(f"Сессионный Bounce Rate: {bounce_analysis['bounce_rate']:.2f}%")
+        else:
+            print("Прямых сессий: н/д")
+            print("Сессий с отказом: н/д")
+            print("Сессионный Bounce Rate: н/д")
+        print(f"Покрытие валидными IP: {bounce_analysis.get('valid_ip_share', 100):.2f}%")
+        if not bounce_analysis.get('session_metrics_reliable', True):
+            print("ВНИМАНИЕ: сессионные метрики ненадёжны из-за отсутствующих/некорректных IP.")
 
         if search_analyses is None:
             search_analyses = {}
@@ -1865,9 +2088,14 @@ class DirectTrafficAnalyzer:
             print(f"\n{engine_name.upper()} TRAFFIC (REFERER {engine_name.upper()})")
             print(f"Запросов с {engine_name} referer: {analysis.get('total', analysis.get(f'total_{engine_key}', 0))}")
             print(f"Доля от всех запросов: {analysis.get('share', analysis.get(f'{engine_key}_share', 0)):.2f}%")
-            print(f"{engine_name}-сессий: {analysis.get('sessions', 0)}")
-            print(f"Отказов {engine_name}-трафика: {analysis.get('bounces', 0)}")
-            print(f"Bounce Rate {engine_name}-трафика: {analysis.get('bounce_rate', 0):.2f}%")
+            if analysis.get('bounce_rate_available', False):
+                print(f"{engine_name}-сессий: {analysis.get('sessions', 0)}")
+                print(f"Отказов {engine_name}-трафика: {analysis.get('bounces', 0)}")
+                print(f"Bounce Rate {engine_name}-трафика: {analysis.get('bounce_rate', 0):.2f}%")
+            else:
+                print(f"{engine_name}-сессии: н/д")
+                print(f"Отказы {engine_name}-трафика: н/д")
+                print(f"Bounce Rate {engine_name}-трафика: н/д")
             top_urls = analysis.get('top_urls', [])[:5]
             if top_urls:
                 print(f"Топ URL из {engine_name}:")
@@ -1876,14 +2104,17 @@ class DirectTrafficAnalyzer:
         
         print("\nПОДОЗРИТЕЛЬНАЯ АКТИВНОСТЬ")
         suspicious_ips = suspicious_patterns['suspicious_ips']
+        print(f"Подозрительных запросов: {suspicious_patterns.get('suspicious_request_count', 0):,}")
         print(f"Подозрительных IP: {len(suspicious_ips)}")
+        if not suspicious_patterns.get('ip_attribution_available', False):
+            print("Атрибуция по IP: недоступна (в логе нет валидных клиентских IP)")
         
         if suspicious_ips:
             print("\nТоп подозрительных IP:")
             sorted_ips = sorted(suspicious_ips, key=lambda x: x['score'], reverse=True)[:5]
             for ip in sorted_ips:
                 country = ip.get('country', 'Unknown')
-                print(f"  - {ip['ip']} ({country}): Score {ip['score']}, Отказов {ip['bounce_count']}")
+                print(f"  - {ip['ip']} ({country}): Score {ip['score']}, запросов {ip['request_count']}")
                 if ip['reasons']:
                     print(f"    Причины: {', '.join(ip['reasons'])}")
         

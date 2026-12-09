@@ -22,6 +22,14 @@ def _search_share(engine_key, analysis):
     return analysis.get('share', analysis.get(f'{engine_key}_share', 0))
 
 
+def _rate_or_na(value, available=True):
+    return f"{value:.2f}%" if available else "н/д"
+
+
+def _count_or_na(value, available=True):
+    return value if available else "н/д"
+
+
 class HtmlReporter:
     """Генератор отчетов в HTML"""
     
@@ -37,13 +45,15 @@ class HtmlReporter:
             return html.escape(str(value), quote=True)
         
         # Подготовка данных
+        bounce_available = bounce_analysis.get('bounce_rate_available', False)
         summary_rows = [
-            ('Прямых заходов', bounce_analysis['total_direct']),
-            ('Отказов', bounce_analysis['bounces']),
-            ('Не отказов', bounce_analysis['non_bounces']),
-            ('Процент отказов', f"{bounce_analysis['bounce_rate']:.2f}%"),
-            ('Прямых сессий', bounce_analysis.get('direct_sessions', 0)),
-            ('Сессий с отказом', bounce_analysis.get('bounce_sessions', 0)),
+            ('Direct-хитов', bounce_analysis.get('total_direct_hits', 0)),
+            ('Прямых сессий', _count_or_na(bounce_analysis.get('direct_sessions', 0), bounce_available)),
+            ('Сессий с отказом', _count_or_na(bounce_analysis.get('bounce_sessions', 0), bounce_available)),
+            ('Bounce Rate', _rate_or_na(bounce_analysis['bounce_rate'], bounce_available)),
+            ('Покрытие валидными IP', f"{bounce_analysis.get('valid_ip_share', 100):.2f}%"),
+            ('Подозрительных запросов', suspicious_patterns.get('suspicious_request_count', 0)),
+            ('Подозрительных IP', len(suspicious_patterns.get('suspicious_ips', [])) if suspicious_patterns.get('ip_attribution_available') else 'н/д'),
         ]
 
         for engine_key, analysis in search_analyses.items():
@@ -51,7 +61,7 @@ class HtmlReporter:
             summary_rows.extend([
                 (f'Запросов с {engine_name} referer', _search_total(engine_key, analysis)),
                 (f'Доля {engine_name} referer', f"{_search_share(engine_key, analysis):.2f}%"),
-                (f'{engine_name} Bounce Rate', f"{analysis.get('bounce_rate', 0):.2f}%"),
+                (f'{engine_name} Bounce Rate', _rate_or_na(analysis.get('bounce_rate', 0), analysis.get('bounce_rate_available', False))),
             ])
         
         if summary_extra:
@@ -109,6 +119,30 @@ class HtmlReporter:
                 </div>
         """
 
+        if not bounce_available:
+            html_content += """
+                <div class="card"><b>Качество данных:</b> сессии и Bounce Rate не рассчитаны,
+                потому что покрытие валидными клиентскими IP ниже 95%. «н/д» не означает отсутствие отказов.</div>
+            """
+
+        if suspicious_patterns.get('attack_categories'):
+            html_content += """
+                <h2>Подозрительная активность</h2>
+                <table><thead><tr><th>Категория</th><th>Запросов</th></tr></thead><tbody>
+            """
+            for row in suspicious_patterns['attack_categories'][:20]:
+                html_content += f"<tr><td>{esc(row['category'])}</td><td>{esc(row['count'])}</td></tr>"
+            html_content += "</tbody></table>"
+
+        if suspicious_patterns.get('top_suspicious_paths'):
+            html_content += """
+                <h3>Топ подозрительных URL</h3>
+                <table><thead><tr><th>URL</th><th>Запросов</th></tr></thead><tbody>
+            """
+            for path, count in suspicious_patterns['top_suspicious_paths'][:30]:
+                html_content += f"<tr><td>{esc(path)}</td><td>{esc(count)}</td></tr>"
+            html_content += "</tbody></table>"
+
         for engine_key, analysis in search_analyses.items():
             engine_name = analysis.get('engine_name', engine_key.capitalize())
             html_content += f"""
@@ -123,9 +157,9 @@ class HtmlReporter:
                     <tbody>
                         <tr><td>Запросов с {esc(engine_name)} referer</td><td>{esc(_search_total(engine_key, analysis))}</td></tr>
                         <tr><td>Доля от всех запросов</td><td>{_search_share(engine_key, analysis):.2f}%</td></tr>
-                        <tr><td>{esc(engine_name)}-сессий</td><td>{esc(analysis.get('sessions', 0))}</td></tr>
-                        <tr><td>Отказов {esc(engine_name)}-трафика</td><td>{esc(analysis.get('bounces', 0))}</td></tr>
-                        <tr><td>Bounce Rate {esc(engine_name)}-трафика</td><td>{analysis.get('bounce_rate', 0):.2f}%</td></tr>
+                        <tr><td>{esc(engine_name)}-сессий</td><td>{esc(_count_or_na(analysis.get('sessions', 0), analysis.get('bounce_rate_available', False)))}</td></tr>
+                        <tr><td>Отказов {esc(engine_name)}-трафика</td><td>{esc(_count_or_na(analysis.get('bounces', 0), analysis.get('bounce_rate_available', False)))}</td></tr>
+                        <tr><td>Bounce Rate {esc(engine_name)}-трафика</td><td>{esc(_rate_or_na(analysis.get('bounce_rate', 0), analysis.get('bounce_rate_available', False)))}</td></tr>
                     </tbody>
                 </table>
             """
@@ -154,6 +188,7 @@ class HtmlReporter:
 
         if investigation:
             contrib = investigation.get('bounce_contribution', {})
+            contrib_available = contrib.get('available', False)
             html_content += f"""
                 <h2>Заключение для проверки</h2>
                 <div class="card">{esc(investigation.get('conclusion', ''))}</div>
@@ -167,10 +202,10 @@ class HtmlReporter:
                         </tr>
                     </thead>
                     <tbody>
-                        <tr><td>Исходный Bounce Rate</td><td>{contrib.get('raw_bounce_rate', 0):.2f}%</td></tr>
-                        <tr><td>Подозрительных отказов</td><td>{esc(contrib.get('suspicious_bounces', 0))}</td></tr>
-                        <tr><td>Доля подозрительных отказов</td><td>{contrib.get('suspicious_bounce_share', 0):.2f}%</td></tr>
-                        <tr><td>Bounce Rate после исключения подозрительных</td><td>{contrib.get('cleaned_bounce_rate', 0):.2f}%</td></tr>
+                        <tr><td>Исходный Bounce Rate</td><td>{esc(_rate_or_na(contrib.get('raw_bounce_rate', 0), contrib_available))}</td></tr>
+                        <tr><td>Подозрительных отказов</td><td>{esc(_count_or_na(contrib.get('suspicious_bounces', 0), contrib_available))}</td></tr>
+                        <tr><td>Доля подозрительных отказов</td><td>{esc(_rate_or_na(contrib.get('suspicious_bounce_share', 0), contrib_available))}</td></tr>
+                        <tr><td>Bounce Rate после исключения подозрительных</td><td>{esc(_rate_or_na(contrib.get('cleaned_bounce_rate', 0), contrib_available))}</td></tr>
                     </tbody>
                 </table>
             """
@@ -195,9 +230,9 @@ class HtmlReporter:
                         <tr>
                             <td>{esc(row['period'])}</td>
                             <td>{esc(row['start'])} - {esc(row['end'])}</td>
-                            <td>{esc(row['direct'])}</td>
-                            <td>{esc(row['bounces'])}</td>
-                            <td>{row['bounce_rate']:.2f}%</td>
+                            <td>{esc(_count_or_na(row['direct'], row.get('bounce_rate_available', False)))}</td>
+                            <td>{esc(_count_or_na(row['bounces'], row.get('bounce_rate_available', False)))}</td>
+                            <td>{esc(_rate_or_na(row['bounce_rate'], row.get('bounce_rate_available', False)))}</td>
                         </tr>
                     """
                 html_content += """

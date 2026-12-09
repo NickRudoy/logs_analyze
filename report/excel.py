@@ -41,6 +41,14 @@ def _search_share(engine_key, analysis):
     return analysis.get('share', analysis.get(f'{engine_key}_share', 0))
 
 
+def _rate_or_na(value, available=True):
+    return f"{value:.2f}%" if available else "н/д"
+
+
+def _count_or_na(value, available=True):
+    return value if available else "н/д"
+
+
 def load_excel_for_ai(excel_path: str) -> dict:
     """Загружает данные из Excel-отчёта для передачи в AI анализатор.
     
@@ -413,22 +421,31 @@ class ExcelReporter:
         
         with pd.ExcelWriter(self.output_path, engine='openpyxl') as writer:
             # Сводка
+            bounce_available = bounce_analysis.get('bounce_rate_available', False)
             summary_data = {
                 'Метрика': [
-                    'Прямых заходов',
-                    'Отказов',
-                    'Не отказов',
-                    'Процент отказов (%)',
+                    'Direct-хитов',
                     'Прямых сессий',
                     'Сессий с отказом',
+                    'Сессий без отказа',
+                    'Сессионный Bounce Rate (%)',
+                    'Покрытие валидными IP (%)',
+                    'Сессионные метрики надёжны',
+                    'Подозрительных запросов',
+                    'Подозрительных запросов без IP',
+                    'Атрибуция атак по IP доступна',
                 ],
                 'Значение': [
-                    bounce_analysis['total_direct'],
-                    bounce_analysis['bounces'],
-                    bounce_analysis['non_bounces'],
-                    f"{bounce_analysis['bounce_rate']:.2f}%",
-                    bounce_analysis.get('direct_sessions', 0),
-                    bounce_analysis.get('bounce_sessions', 0),
+                    bounce_analysis.get('total_direct_hits', bounce_analysis['total_direct']),
+                    _count_or_na(bounce_analysis.get('direct_sessions', 0), bounce_available),
+                    _count_or_na(bounce_analysis.get('bounce_sessions', 0), bounce_available),
+                    _count_or_na(bounce_analysis['non_bounces'], bounce_available),
+                    _rate_or_na(bounce_analysis['bounce_rate'], bounce_available),
+                    f"{bounce_analysis.get('valid_ip_share', 100):.2f}%",
+                    'Да' if bounce_analysis.get('session_metrics_reliable', True) else 'Нет',
+                    suspicious_patterns.get('suspicious_request_count', 0),
+                    suspicious_patterns.get('suspicious_requests_without_valid_ip', 0),
+                    'Да' if suspicious_patterns.get('ip_attribution_available') else 'Нет',
                 ]
             }
 
@@ -444,9 +461,9 @@ class ExcelReporter:
                 summary_data['Значение'].extend([
                     _search_total(engine_key, analysis),
                     f"{_search_share(engine_key, analysis):.2f}%",
-                    analysis.get('sessions', 0),
-                    analysis.get('bounces', 0),
-                    f"{analysis.get('bounce_rate', 0):.2f}%",
+                    _count_or_na(analysis.get('sessions', 0), analysis.get('bounce_rate_available', False)),
+                    _count_or_na(analysis.get('bounces', 0), analysis.get('bounce_rate_available', False)),
+                    _rate_or_na(analysis.get('bounce_rate', 0), analysis.get('bounce_rate_available', False)),
                 ])
             
             if summary_extra:
@@ -525,14 +542,16 @@ class ExcelReporter:
                 }]).to_excel(writer, sheet_name='Заключение', index=False)
 
                 contrib = investigation.get('bounce_contribution', {})
+                contrib_available = contrib.get('available', False)
                 contribution_data = [
-                    {'Метрика': 'Прямых заходов', 'Значение': contrib.get('total_direct', 0)},
-                    {'Метрика': 'Отказов direct', 'Значение': contrib.get('total_bounces', 0)},
-                    {'Метрика': 'Исходный Bounce Rate (%)', 'Значение': f"{contrib.get('raw_bounce_rate', 0):.2f}%"},
-                    {'Метрика': 'Подозрительных отказов', 'Значение': contrib.get('suspicious_bounces', 0)},
-                    {'Метрика': 'Доля подозрительных отказов (%)', 'Значение': f"{contrib.get('suspicious_bounce_share', 0):.2f}%"},
-                    {'Метрика': 'Отказов после исключения подозрительных', 'Значение': contrib.get('cleaned_bounces', 0)},
-                    {'Метрика': 'Bounce Rate после исключения (%)', 'Значение': f"{contrib.get('cleaned_bounce_rate', 0):.2f}%"},
+                    {'Метрика': 'Сессионные показатели доступны', 'Значение': 'Да' if contrib_available else 'Нет'},
+                    {'Метрика': 'Прямых сессий', 'Значение': _count_or_na(contrib.get('total_direct', 0), contrib_available)},
+                    {'Метрика': 'Отказов direct', 'Значение': _count_or_na(contrib.get('total_bounces', 0), contrib_available)},
+                    {'Метрика': 'Исходный Bounce Rate (%)', 'Значение': _rate_or_na(contrib.get('raw_bounce_rate', 0), contrib_available)},
+                    {'Метрика': 'Подозрительных отказов', 'Значение': _count_or_na(contrib.get('suspicious_bounces', 0), contrib_available)},
+                    {'Метрика': 'Доля подозрительных отказов (%)', 'Значение': _rate_or_na(contrib.get('suspicious_bounce_share', 0), contrib_available)},
+                    {'Метрика': 'Отказов после исключения подозрительных', 'Значение': _count_or_na(contrib.get('cleaned_bounces', 0), contrib_available)},
+                    {'Метрика': 'Bounce Rate после исключения (%)', 'Значение': _rate_or_na(contrib.get('cleaned_bounce_rate', 0), contrib_available)},
                 ]
                 pd.DataFrame(contribution_data).to_excel(writer, sheet_name='Вклад в bounce', index=False)
 
@@ -544,9 +563,10 @@ class ExcelReporter:
                             'Начало': row['start'],
                             'Конец': row['end'],
                             'Всего запросов': row['total_requests'],
-                            'Direct': row['direct'],
-                            'Отказы': row['bounces'],
-                            'Bounce Rate (%)': f"{row['bounce_rate']:.2f}%"
+                            'Direct-хитов': row.get('direct_hits', 0),
+                            'Direct-сессий': _count_or_na(row['direct'], row.get('bounce_rate_available', False)),
+                            'Отказы': _count_or_na(row['bounces'], row.get('bounce_rate_available', False)),
+                            'Bounce Rate (%)': _rate_or_na(row['bounce_rate'], row.get('bounce_rate_available', False))
                         })
                     pd.DataFrame(period_rows).to_excel(writer, sheet_name='Сравнение периодов', index=False)
 
@@ -711,11 +731,34 @@ class ExcelReporter:
                     daily_data.append({
                         'Дата': row['date'],
                         'Всего запросов': row['total_requests'],
-                        'Прямых заходов': row['direct'],
-                        'Отказов': row['bounces'],
-                        'Процент отказов (%)': f"{row['bounce_rate']:.2f}%"
+                        'Direct-хитов': row.get('direct_hits', row['direct']),
+                        'Direct-сессий': _count_or_na(row['direct'], row.get('bounce_rate_available', False)),
+                        'Сессий с отказом': _count_or_na(row['bounces'], row.get('bounce_rate_available', False)),
+                        'Хитов без валидного IP': row.get('invalid_ip_hits', 0),
+                        'Сессионный Bounce Rate (%)': _rate_or_na(row['bounce_rate'], row.get('bounce_rate_available', False))
                     })
                 pd.DataFrame(daily_data).to_excel(writer, sheet_name='Обзор по датам', index=False)
+
+            if suspicious_patterns.get('attack_categories'):
+                pd.DataFrame([
+                    {'Категория': row['category'], 'Подозрительных запросов': row['count']}
+                    for row in suspicious_patterns['attack_categories']
+                ]).to_excel(writer, sheet_name='Подозрительные категории', index=False)
+            if suspicious_patterns.get('top_suspicious_paths'):
+                pd.DataFrame([
+                    {'URL': path, 'Подозрительных запросов': count}
+                    for path, count in suspicious_patterns['top_suspicious_paths']
+                ]).to_excel(writer, sheet_name='Подозрительные URL', index=False)
+            if suspicious_patterns.get('top_suspicious_user_agents'):
+                pd.DataFrame([
+                    {'User-Agent': ua, 'Подозрительных запросов': count}
+                    for ua, count in suspicious_patterns['top_suspicious_user_agents']
+                ]).to_excel(writer, sheet_name='Подозрительные UA', index=False)
+            if suspicious_patterns.get('daily_suspicious'):
+                pd.DataFrame([
+                    {'Дата': row['date'], 'Подозрительных запросов': row['count']}
+                    for row in suspicious_patterns['daily_suspicious']
+                ]).to_excel(writer, sheet_name='Подозрительные по датам', index=False)
 
             for engine_key, analysis in search_analyses.items():
                 engine_name = analysis.get('engine_name', engine_key.capitalize())
@@ -729,8 +772,8 @@ class ExcelReporter:
                             'Всего запросов': row['total_requests'],
                             f'Запросов с {engine_name} referer': row.get(request_key, row.get('search_requests', 0)),
                             f'Доля {engine_name} referer (%)': f"{row.get(share_key, row.get('search_share', 0)):.2f}%",
-                            f'Отказов {engine_name}-трафика': row['bounces'],
-                            f'Bounce Rate {engine_name}-трафика (%)': f"{row['bounce_rate']:.2f}%"
+                            f'Отказов {engine_name}-трафика': _count_or_na(row['bounces'], row.get('bounce_rate_available', False)),
+                            f'Bounce Rate {engine_name}-трафика (%)': _rate_or_na(row['bounce_rate'], row.get('bounce_rate_available', False))
                         })
                     pd.DataFrame(daily_data).to_excel(writer, sheet_name=f'{engine_name} по датам', index=False)
 

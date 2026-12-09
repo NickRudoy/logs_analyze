@@ -26,6 +26,14 @@ def _search_share(engine_key, analysis):
     return analysis.get('share', analysis.get(f'{engine_key}_share', 0))
 
 
+def _rate_or_na(value, available=True):
+    return f"{value:.2f}%" if available else "н/д"
+
+
+def _count_or_na(value, available=True):
+    return f"{value:,}" if available else "н/д"
+
+
 class PdfReporter:
     """Генератор профессионального PDF-резюме через системный HTML->PDF converter."""
 
@@ -117,9 +125,13 @@ class PdfReporter:
 
         anomaly_count = len(load_analysis.get("anomalies", [])) if load_analysis else 0
         high_load_count = len(load_analysis.get("high_load_periods", [])) if load_analysis else 0
+        bounce_available = bounce_analysis.get("bounce_rate_available", False)
+        suspicious_requests = suspicious_patterns.get("suspicious_request_count", 0)
         metrics = [
-            ["Direct", f"{bounce_analysis.get('total_direct', 0):,}", "Отказы", f"{bounce_analysis.get('bounces', 0):,}"],
-            ["Bounce Rate", f"{bounce_analysis.get('bounce_rate', 0):.2f}%", "Подозрительные IP", str(len(suspicious_patterns.get("suspicious_ips", [])))],
+            ["Direct-хиты", f"{bounce_analysis.get('total_direct_hits', bounce_analysis.get('total_direct', 0)):,}", "Подозрительные запросы", f"{suspicious_requests:,}"],
+            ["Direct-сессии", _count_or_na(bounce_analysis.get('direct_sessions', 0), bounce_available), "Сессии с отказом", _count_or_na(bounce_analysis.get('bounce_sessions', 0), bounce_available)],
+            ["Bounce Rate", _rate_or_na(bounce_analysis.get('bounce_rate', 0), bounce_available), "Покрытие IP", f"{bounce_analysis.get('valid_ip_share', 100):.2f}%"],
+            ["Подозрительные IP", str(len(suspicious_patterns.get("suspicious_ips", []))) if suspicious_patterns.get('ip_attribution_available') else "н/д", "Подозрительных UA", str(len(suspicious_patterns.get("suspicious_user_agents", [])))],
             ["Аномалии", str(anomaly_count), "Высокая нагрузка", str(high_load_count)],
         ]
         if summary_extra:
@@ -137,9 +149,22 @@ class PdfReporter:
                 f"{engine_name} referer",
                 f"{_search_total(engine_key, analysis):,}",
                 f"{engine_name} Bounce Rate",
-                f"{analysis.get('bounce_rate', 0):.2f}%",
+                _rate_or_na(analysis.get('bounce_rate', 0), analysis.get('bounce_rate_available', False)),
             ])
         story.append(self._rl_table(metrics, [34 * mm, 38 * mm, 40 * mm, 38 * mm], font_size=9, header=False))
+
+        if not bounce_available:
+            story.append(Spacer(1, 6))
+            story.append(Paragraph(
+                "<b>Качество данных:</b> сессионные показатели и Bounce Rate не рассчитаны, "
+                "поскольку покрытие валидными клиентскими IP ниже 95%. Значение «н/д» не означает отсутствие отказов. "
+                "Подозрительные запросы рассчитаны независимо по URL, методу, payload и User-Agent.",
+                styles["LeadRu"],
+            ))
+
+        if investigation.get("conclusion"):
+            story.append(Paragraph("Ключевой вывод", styles["H2Ru"]))
+            story.append(Paragraph(self._p(investigation["conclusion"]), styles["LeadRu"]))
 
         if search_analyses:
             story.append(Paragraph("Поисковый трафик", styles["H2Ru"]))
@@ -150,25 +175,11 @@ class PdfReporter:
                     engine_name,
                     f"{_search_total(engine_key, analysis):,}",
                     f"{_search_share(engine_key, analysis):.2f}%",
-                    f"{analysis.get('sessions', 0):,}",
-                    f"{analysis.get('bounces', 0):,}",
-                    f"{analysis.get('bounce_rate', 0):.2f}%",
+                    _count_or_na(analysis.get('sessions', 0), analysis.get('bounce_rate_available', False)),
+                    _count_or_na(analysis.get('bounces', 0), analysis.get('bounce_rate_available', False)),
+                    _rate_or_na(analysis.get('bounce_rate', 0), analysis.get('bounce_rate_available', False)),
                 ])
             story.append(self._rl_table(rows, [28 * mm, 25 * mm, 22 * mm, 24 * mm, 24 * mm, 28 * mm]))
-            for engine_key, analysis in search_analyses.items():
-                engine_name = analysis.get("engine_name", engine_key.capitalize())
-                rows = [["Тип", "Значение", "Запросов"]]
-                for url, count in analysis.get("top_urls", [])[:6]:
-                    rows.append(["URL", url, f"{count:,}"])
-                for referer, count in analysis.get("top_referers", [])[:6]:
-                    rows.append(["Referer", referer, f"{count:,}"])
-                if len(rows) > 1:
-                    story.append(Paragraph(f"Топ переходы из {engine_name}", styles["H3Ru"]))
-                    story.append(self._rl_table(rows, [20 * mm, 120 * mm, 22 * mm], font_size=7.1))
-
-        if investigation.get("conclusion"):
-            story.append(Paragraph("Executive Summary", styles["H2Ru"]))
-            story.append(Paragraph(self._p(investigation["conclusion"]), styles["LeadRu"]))
 
         solution_rows = self._task_solution_rows(bounce_analysis, suspicious_patterns, investigation)
         if solution_rows:
@@ -177,19 +188,39 @@ class PdfReporter:
 
         charts = self._build_chart_table(bounce_analysis, suspicious_patterns, security)
         if charts:
+            story.append(PageBreak())
             story.append(Paragraph("Визуальная сводка", styles["H2Ru"]))
             story.append(charts)
 
-        if contrib:
+        if contrib and contrib.get('available'):
             story.append(Paragraph("Вклад подозрительного трафика в bounce", styles["H2Ru"]))
             rows = [
                 ["Метрика", "Значение"],
-                ["Исходный Bounce Rate", f"{contrib.get('raw_bounce_rate', 0):.2f}%"],
+                ["Исходный Bounce Rate", _rate_or_na(contrib.get('raw_bounce_rate', 0), True)],
                 ["Подозрительные отказы", f"{contrib.get('suspicious_bounces', 0):,}"],
                 ["Доля подозрительных отказов", f"{contrib.get('suspicious_bounce_share', 0):.2f}%"],
                 ["Bounce Rate после исключения", f"{contrib.get('cleaned_bounce_rate', 0):.2f}%"],
             ]
             story.append(self._rl_table(rows, [80 * mm, 50 * mm]))
+
+        if suspicious_patterns.get("attack_categories"):
+            story.append(Paragraph("Доказательства подозрительной активности", styles["H2Ru"]))
+            rows = [["Категория", "Запросов"]]
+            for row in suspicious_patterns["attack_categories"][:10]:
+                rows.append([row["category"], f"{row['count']:,}"])
+            story.append(self._rl_table(rows, [105 * mm, 35 * mm]))
+        if suspicious_patterns.get("top_suspicious_paths"):
+            story.append(Paragraph("Топ подозрительных URL", styles["H3Ru"]))
+            rows = [["URL", "Запросов"]]
+            for path, count in suspicious_patterns["top_suspicious_paths"][:12]:
+                rows.append([path, f"{count:,}"])
+            story.append(self._rl_table(rows, [135 * mm, 28 * mm], font_size=7.4))
+        if suspicious_patterns.get("top_suspicious_user_agents"):
+            story.append(Paragraph("Топ User-Agent в подозрительных запросах", styles["H3Ru"]))
+            rows = [["User-Agent", "Запросов"]]
+            for user_agent, count in suspicious_patterns["top_suspicious_user_agents"][:10]:
+                rows.append([user_agent, f"{count:,}"])
+            story.append(self._rl_table(rows, [135 * mm, 28 * mm], font_size=7.1))
 
         if security.get("mitre_matrix"):
             story.append(Paragraph("Матрица угроз", styles["H2Ru"]))
@@ -274,10 +305,21 @@ class PdfReporter:
         contrib = investigation.get("bounce_contribution", {})
         security = investigation.get("security", {})
         block_count = len(investigation.get("block_ips", []))
+        bounce_available = bounce_analysis.get('bounce_rate_available', False)
         rows = [
-            ["Проблема", f"Рост отказов по direct-трафику. В текущем срезе Bounce Rate: {bounce_analysis.get('bounce_rate', 0):.2f}%."],
-            ["Основная причина", f"Подозрительные отказы: {contrib.get('suspicious_bounces', 0):,} ({contrib.get('suspicious_bounce_share', 0):.2f}% direct-отказов)."],
-            ["Рекомендуемое действие", f"Заблокировать/ограничить {block_count} IP, закрыть sensitive paths, включить rate-limit и проверить allowlist."],
+            ["Direct и отказы", (
+                f"Bounce Rate: {_rate_or_na(bounce_analysis.get('bounce_rate', 0), bounce_available)}. "
+                f"Direct-хитов: {bounce_analysis.get('total_direct_hits', 0):,}; "
+                f"покрытие IP: {bounce_analysis.get('valid_ip_share', 100):.2f}%."
+            )],
+            ["Подозрительная активность", (
+                f"Обнаружено {suspicious_patterns.get('suspicious_request_count', 0):,} запросов "
+                "с явными признаками сканирования/атаки."
+            )],
+            ["Рекомендуемое действие", (
+                f"Ограничить {block_count} атрибутированных IP, закрыть sensitive paths, "
+                "включить rate-limit и проверить allowlist."
+            )],
         ]
         if security.get("payload_summary"):
             payloads = ", ".join(f"{x['payload_type']} ({x['count']})" for x in security["payload_summary"][:3])
@@ -292,11 +334,17 @@ class PdfReporter:
 
         charts = []
         daily = bounce_analysis.get("daily_stats", [])
-        if daily:
+        if daily and bounce_analysis.get('bounce_rate_available', False):
             charts.append(self._line_chart(
                 "Bounce Rate по дням",
                 [(row["date"][5:], row.get("bounce_rate", 0)) for row in daily[-21:]],
                 value_suffix="%",
+            ))
+        suspicious_daily = suspicious_patterns.get('daily_suspicious', [])
+        if suspicious_daily:
+            charts.append(self._line_chart(
+                "Подозрительные запросы по дням",
+                [(row['date'][5:], row.get('count', 0)) for row in suspicious_daily[-21:]],
             ))
         top_ips = sorted(
             suspicious_patterns.get("suspicious_ips", []),
@@ -305,8 +353,8 @@ class PdfReporter:
         )[:10]
         if top_ips:
             charts.append(self._bar_chart(
-                "Топ IP по отказам",
-                [(row["ip"], row.get("bounce_count", 0)) for row in top_ips],
+                "Топ IP по подозрительным запросам",
+                [(row["ip"], row.get("request_count", row.get("bounce_count", 0))) for row in top_ips],
             ))
         categories = suspicious_patterns.get("attack_categories", [])[:8]
         if categories:

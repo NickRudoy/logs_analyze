@@ -14,6 +14,12 @@ class ErrorLogAnalyzer:
         r'^(?P<ts>\d{4}/\d{2}/\d{2} \d{2}:\d{2}:\d{2}) '
         r'\[(?P<level>\w+)\] (?P<pid>[^:]+): (?P<message>.*)$'
     )
+    APACHE_RE = re.compile(
+        r'^\[(?P<ts>[A-Za-z]{3} [A-Za-z]{3}\s+\d{1,2} \d{2}:\d{2}:\d{2}(?:\.\d+)? \d{4})\] '
+        r'\[(?:(?P<module>[^:]+):)?(?P<level>[^\]]+)\] '
+        r'\[pid (?P<pid>\d+)(?::tid \d+)?\] '
+        r'(?P<message>.*)$'
+    )
     PHP_START_RE = re.compile(
         r'^\[(?P<ts>\d{2}-[A-Za-z]{3}-\d{4} \d{2}:\d{2}:\d{2})(?: [^\]]+)?\] '
         r'PHP (?P<level>[^:]+):\s+(?P<message>.*)$'
@@ -41,11 +47,19 @@ class ErrorLogAnalyzer:
             def is_error_log(path):
                 name = path.name.lower()
                 suffixes = ''.join(path.suffixes).lower()
-                has_error_marker = 'error.log' in name or 'php_errors' in name or 'php-error' in name
+                has_error_marker = (
+                    'error.log' in name
+                    or 'error_log' in name
+                    or 'error' in name
+                    or 'php_errors' in name
+                    or 'php-error' in name
+                )
                 supported_suffix = (
-                    path.suffix in {'', '.log', '.gz', '.txt'}
-                    or suffixes.endswith(('.log.gz', '.txt.gz'))
+                    path.suffix in {'', '.log', '.gz', '.txt', '.error_log'}
+                    or name.endswith(('.error_log', '.error_log.gz', 'error.log', 'error_log'))
+                    or suffixes.endswith(('.log.gz', '.txt.gz', '.error_log.gz'))
                     or re.search(r'\.log\.\d+(\.gz)?$', name) is not None
+                    or re.search(r'error[._-]?log', name) is not None
                 )
                 return has_error_marker and supported_suffix
 
@@ -133,6 +147,8 @@ class ErrorLogAnalyzer:
             if not line:
                 continue
             entry = self._parse_nginx_line(line, log_file.name, line_num)
+            if not entry:
+                entry = self._parse_apache_line(line, log_file.name, line_num)
             if entry:
                 self._append_if_in_period(entry)
             else:
@@ -203,6 +219,59 @@ class ErrorLogAnalyzer:
             'stack_trace': '',
         }
 
+    def _parse_apache_line(self, line, source_file, line_num):
+        match = self.APACHE_RE.match(line)
+        if not match:
+            return None
+        ts_raw = match.group('ts')
+        clean_ts = re.sub(r'\.\d+', '', ts_raw)
+        try:
+            ts = datetime.strptime(clean_ts, '%a %b %d %H:%M:%S %Y')
+        except ValueError:
+            return None
+        message = match.group('message')
+        level = match.group('level').lower()
+
+        client = ''
+        client_match = re.search(r'\[client\s+([^:\]]+)(?::\d+)?\]', message)
+        if client_match:
+            client = client_match.group(1).strip()
+
+        referrer = ''
+        ref_match = re.search(r'referer:\s*([^\s,]+)', message)
+        if ref_match:
+            referrer = ref_match.group(1).strip()
+
+        url = ''
+        path_match = re.search(r'(?:configuration:\s*|directory:\s*|script\s+|file:\s*)(/[^\s,]+)', message)
+        if path_match:
+            url = path_match.group(1).strip()
+            if '/var/www/' in url:
+                parts = url.split('/var/www/')
+                if len(parts) > 1:
+                    subparts = parts[1].split('/', 2)
+                    if len(subparts) == 3:
+                        url = '/' + subparts[2]
+
+        return {
+            'source': 'apache',
+            'source_file': source_file,
+            'line_num': line_num,
+            'timestamp': ts,
+            'level': level,
+            'message': message,
+            'client': client,
+            'server': '',
+            'request': '',
+            'method': '-',
+            'url': url,
+            'protocol': '',
+            'upstream': match.group('module') or '',
+            'host': '',
+            'referrer': referrer,
+            'stack_trace': '',
+        }
+
     def _build_php_entry(self, match, source_file, line_num):
         try:
             ts = datetime.strptime(match.group('ts'), '%d-%b-%Y %H:%M:%S')
@@ -257,7 +326,7 @@ class ErrorLogAnalyzer:
         checks = [
             ('disk', ['no space left on device', 'incomplete', 'pwritev()', 'write() to']),
             ('upstream/504-risk', ['upstream timed out', 'connect() to unix:', 'resource temporarily unavailable', 'recv() failed', 'no live upstreams']),
-            ('attack scan', ['/.env', '.env.', '/.git', 'wp-config', 'wp-content', 'wp-includes', 'backup.', 'dump.', 'archive.', '.tar', '.gz', 'config.js', 'settings.js', 'env.js', 'shell?', 'wget http', 'curl http', 'mozi']),
+            ('attack scan', ['/.env', '.env.', '/.git', 'wp-config', 'wp-content', 'wp-includes', 'backup.', 'dump.', 'archive.', '.tar', '.gz', 'config.js', 'settings.js', 'env.js', 'shell?', 'wget http', 'curl http', 'mozi', 'alfa', 'alfacgiapi', 'webshell', 'xtlqsdnu']),
             ('captcha/php app error', ['yasmartcaptcha', 'ajaxform', 'formit', 'php fatal error', 'php parse error', 'php warning']),
             ('rate limiting / load pressure', ['delaying request', 'limiting requests', 'limit_req']),
             ('missing file/cache', ['openat()', 'no such file or directory', 'directory index']),

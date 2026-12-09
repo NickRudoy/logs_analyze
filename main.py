@@ -36,6 +36,14 @@ def _search_share(engine_key: str, analysis: dict) -> float:
     return analysis.get('share', analysis.get(f'{engine_key}_share', 0))
 
 
+def _metric_rate(value: float, available: bool = True) -> str:
+    return f"{value:.2f}%" if available else "н/д"
+
+
+def _metric_count(value: int, available: bool = True) -> str:
+    return f"{value:,}" if available else "н/д"
+
+
 def write_text_summary(output_path: Path, analyzer: DirectTrafficAnalyzer, bounce_analysis: dict, suspicious_patterns: dict, load_analysis: dict, investigation: dict = None, google_analysis: dict = None, yandex_analysis: dict = None, search_analyses: dict = None, page_analysis: dict = None) -> None:
     """Сохраняет краткий текстовый итог анализа."""
     search_analyses = _normalize_search_analyses(search_analyses, google_analysis, yandex_analysis)
@@ -46,24 +54,33 @@ def write_text_summary(output_path: Path, analyzer: DirectTrafficAnalyzer, bounc
         if getattr(analyzer, 'path_filter', None):
             f.write(f"Страница: {analyzer.path_filter} (режим: {analyzer.path_mode})\n")
         f.write(f"Всего записей обработано: {len(analyzer.entries):,}\n")
-        f.write(f"Прямых заходов: {bounce_analysis['total_direct']:,}\n")
-        f.write(f"Отказов: {bounce_analysis['bounces']:,}\n")
-        f.write(f"Bounce Rate: {bounce_analysis['bounce_rate']:.2f}%\n")
+        f.write(f"Direct-хитов: {bounce_analysis.get('total_direct_hits', bounce_analysis['total_direct']):,}\n")
+        bounce_available = bounce_analysis.get('bounce_rate_available', False)
+        f.write(f"Direct-сессий: {_metric_count(bounce_analysis.get('direct_sessions', 0), bounce_available)}\n")
+        f.write(f"Сессий с отказом: {_metric_count(bounce_analysis.get('bounce_sessions', 0), bounce_available)}\n")
+        f.write(f"Сессионный Bounce Rate: {_metric_rate(bounce_analysis['bounce_rate'], bounce_available)}\n")
+        f.write(f"Покрытие валидными IP: {bounce_analysis.get('valid_ip_share', 100):.2f}%\n")
+        if not bounce_analysis.get('session_metrics_reliable', True):
+            f.write("ВНИМАНИЕ: сессионные метрики ненадёжны из-за отсутствующих/некорректных IP.\n")
         if getattr(analyzer, 'path_filter', None):
             f.write(
                 "Примечание: при анализе одной страницы Bounce Rate обычно завышен "
                 "(большинство визитов — один хит).\n"
             )
-        f.write(f"Прямых сессий: {bounce_analysis.get('direct_sessions', 0):,}\n")
-        f.write(f"Сессий с отказом: {bounce_analysis.get('bounce_sessions', 0):,}\n")
         for engine_key, analysis in search_analyses.items():
             engine_name = analysis.get('engine_name', engine_key.capitalize())
             f.write(f"Запросов с {engine_name} referer: {_search_total(engine_key, analysis):,}\n")
             f.write(f"Доля {engine_name} referer: {_search_share(engine_key, analysis):.2f}%\n")
-            f.write(f"{engine_name}-сессий: {analysis.get('sessions', 0):,}\n")
-            f.write(f"Отказов {engine_name}-трафика: {analysis.get('bounces', 0):,}\n")
-            f.write(f"Bounce Rate {engine_name}-трафика: {analysis.get('bounce_rate', 0):.2f}%\n")
+            search_bounce_available = analysis.get('bounce_rate_available', False)
+            f.write(f"{engine_name}-сессий: {_metric_count(analysis.get('sessions', 0), search_bounce_available)}\n")
+            f.write(f"Отказов {engine_name}-трафика: {_metric_count(analysis.get('bounces', 0), search_bounce_available)}\n")
+            f.write(f"Bounce Rate {engine_name}-трафика: {_metric_rate(analysis.get('bounce_rate', 0), search_bounce_available)}\n")
         f.write(f"Подозрительных IP: {len(suspicious_patterns.get('suspicious_ips', []))}\n")
+        f.write(f"Подозрительных запросов: {suspicious_patterns.get('suspicious_request_count', 0):,}\n")
+        f.write(
+            "Атрибуция подозрительных запросов по IP: "
+            + ("доступна\n" if suspicious_patterns.get('ip_attribution_available') else "недоступна\n")
+        )
         if investigation and not investigation.get('geoip_enabled', True):
             f.write("IP из датацентров: GeoIP отключён\n")
         else:
@@ -118,10 +135,11 @@ def write_text_summary(output_path: Path, analyzer: DirectTrafficAnalyzer, bounc
             contrib = investigation.get('bounce_contribution', {})
             f.write("ВКЛАД ПОДОЗРИТЕЛЬНОГО ТРАФИКА В DIRECT BOUNCE\n")
             f.write("---------------------------------------------\n")
-            f.write(f"Сырые отказы direct: {contrib.get('total_bounces', 0):,}\n")
-            f.write(f"Подозрительные отказы: {contrib.get('suspicious_bounces', 0):,}\n")
-            f.write(f"Доля подозрительных отказов: {contrib.get('suspicious_bounce_share', 0):.2f}%\n")
-            f.write(f"Bounce Rate после исключения подозрительных: {contrib.get('cleaned_bounce_rate', 0):.2f}%\n\n")
+            contrib_available = contrib.get('available', False)
+            f.write(f"Сырые отказы direct: {_metric_count(contrib.get('total_bounces', 0), contrib_available)}\n")
+            f.write(f"Подозрительные отказы: {_metric_count(contrib.get('suspicious_bounces', 0), contrib_available)}\n")
+            f.write(f"Доля подозрительных отказов: {_metric_rate(contrib.get('suspicious_bounce_share', 0), contrib_available)}\n")
+            f.write(f"Bounce Rate после исключения подозрительных: {_metric_rate(contrib.get('cleaned_bounce_rate', 0), contrib_available)}\n\n")
 
             if investigation.get('recommendations'):
                 f.write("РЕКОМЕНДОВАНО К БЛОКИРОВКЕ / МОНИТОРИНГУ\n")
@@ -184,9 +202,10 @@ def write_text_summary(output_path: Path, analyzer: DirectTrafficAnalyzer, bounc
                 f.write(
                     f"{row['date']}: "
                     f"всего={row['total_requests']:,}, "
-                    f"direct={row['direct']:,}, "
-                    f"bounce={row['bounces']:,}, "
-                    f"rate={row['bounce_rate']:.2f}%\n"
+                    f"direct_hits={row.get('direct_hits', row['direct']):,}, "
+                    f"direct_sessions={_metric_count(row['direct'], row.get('bounce_rate_available', False))}, "
+                    f"bounce_sessions={_metric_count(row['bounces'], row.get('bounce_rate_available', False))}, "
+                    f"rate={_metric_rate(row['bounce_rate'], row.get('bounce_rate_available', False))}\n"
                 )
             f.write("\n")
 
@@ -201,8 +220,8 @@ def write_text_summary(output_path: Path, analyzer: DirectTrafficAnalyzer, bounc
                     f"{row['date']}: "
                     f"{engine_key}={row.get(request_key, row.get('search_requests', 0)):,}, "
                     f"share={row.get(share_key, row.get('search_share', 0)):.2f}%, "
-                    f"bounce={row['bounces']:,}, "
-                    f"rate={row['bounce_rate']:.2f}%\n"
+                    f"bounce={_metric_count(row['bounces'], row.get('bounce_rate_available', False))}, "
+                    f"rate={_metric_rate(row['bounce_rate'], row.get('bounce_rate_available', False))}\n"
                 )
             if analysis.get('top_urls'):
                 f.write(f"\nТоп URL из {engine_name}:\n")
@@ -227,6 +246,20 @@ def write_text_summary(output_path: Path, analyzer: DirectTrafficAnalyzer, bounc
                     f"{ip['ip']} | score={ip['score']} | "
                     f"bounces={ip['bounce_count']} | country={ip.get('country', 'Unknown')}\n"
                 )
+            f.write("\n")
+
+        if suspicious_patterns.get('attack_categories'):
+            f.write("КАТЕГОРИИ ПОДОЗРИТЕЛЬНЫХ ЗАПРОСОВ\n")
+            f.write("--------------------------------\n")
+            for row in suspicious_patterns['attack_categories'][:15]:
+                f.write(f"{row['count']:,} | {row['category']}\n")
+            f.write("\n")
+
+        if suspicious_patterns.get('top_suspicious_paths'):
+            f.write("ТОП ПОДОЗРИТЕЛЬНЫХ URL\n")
+            f.write("-----------------------\n")
+            for path, count in suspicious_patterns['top_suspicious_paths'][:20]:
+                f.write(f"{count:,} | {path}\n")
             f.write("\n")
 
         if load_analysis and load_analysis.get('high_load_periods'):
@@ -264,12 +297,15 @@ def build_ai_context(analyzer: DirectTrafficAnalyzer, bounce_analysis: dict, sus
             'Страница': getattr(analyzer, 'path_filter', None) or 'весь сайт',
             'Режим фильтра страницы': getattr(analyzer, 'path_mode', None) if getattr(analyzer, 'path_filter', None) else None,
             'Всего записей в логе': len(analyzer.entries),
-            'Прямых заходов': bounce_analysis.get('total_direct', 0),
-            'Отказов': bounce_analysis.get('bounces', 0),
-            'Процент отказов (%)': f"{bounce_analysis.get('bounce_rate', 0):.2f}%",
-            'Прямых сессий': bounce_analysis.get('direct_sessions', 0),
-            'Сессий с отказом': bounce_analysis.get('bounce_sessions', 0),
+            'Direct-хитов': bounce_analysis.get('total_direct_hits', bounce_analysis.get('total_direct', 0)),
+            'Direct-сессий': _metric_count(bounce_analysis.get('direct_sessions', 0), bounce_analysis.get('bounce_rate_available', False)),
+            'Сессий с отказом': _metric_count(bounce_analysis.get('bounce_sessions', 0), bounce_analysis.get('bounce_rate_available', False)),
+            'Сессионный Bounce Rate (%)': _metric_rate(bounce_analysis.get('bounce_rate', 0), bounce_analysis.get('bounce_rate_available', False)),
+            'Покрытие валидными IP (%)': f"{bounce_analysis.get('valid_ip_share', 100):.2f}%",
+            'Сессионные метрики надёжны': 'да' if bounce_analysis.get('session_metrics_reliable', True) else 'нет',
             'Подозрительных IP': len(suspicious_patterns.get('suspicious_ips', [])),
+            'Подозрительных запросов': suspicious_patterns.get('suspicious_request_count', 0),
+            'Атрибуция по IP': 'да' if suspicious_patterns.get('ip_attribution_available') else 'нет',
             'IP из датацентров': len(suspicious_patterns.get('datacenter_ips', [])),
             'Аномалий нагрузки': len(load_analysis.get('anomalies', [])) if load_analysis else 0,
         },
@@ -301,7 +337,9 @@ def build_ai_context(analyzer: DirectTrafficAnalyzer, bounce_analysis: dict, sus
         engine_name = analysis.get('engine_name', engine_key.capitalize())
         context['summary'][f'Запросов с {engine_name} referer'] = _search_total(engine_key, analysis)
         context['summary'][f'Доля {engine_name} referer (%)'] = f"{_search_share(engine_key, analysis):.2f}%"
-        context['summary'][f'Bounce Rate {engine_name}-трафика (%)'] = f"{analysis.get('bounce_rate', 0):.2f}%"
+        context['summary'][f'Bounce Rate {engine_name}-трафика (%)'] = _metric_rate(
+            analysis.get('bounce_rate', 0), analysis.get('bounce_rate_available', False)
+        )
         context['search_traffic'][engine_key] = {
             'engine_name': engine_name,
             'total': _search_total(engine_key, analysis),
